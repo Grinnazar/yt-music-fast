@@ -53,7 +53,7 @@ impl ArtCache {
     pub fn new(rt_handle: Handle) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
-            .user_agent("yt-music-fast/0.1")
+            .user_agent("resona/0.2")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let (tx, rx) = mpsc::unbounded_channel();
@@ -418,11 +418,12 @@ fn decode_banner(bytes: &[u8]) -> Option<ColorImage> {
 }
 
 // ============================================================================
-// Dominant Color Extraction (32x32 Grid, 24 Hue Bins, Saturation^1.6 Vibrance)
+// Dominant Color Extraction (32x32 Grid, 36 Hue Bins, Brightness + Chroma Mood)
 // ============================================================================
 
 /// Extracts a vivid, studio-tuned `AlbumPalette` from an `egui::ColorImage`.
-/// Designed to run off the UI thread (executes in < 50µs on a 32×32 pixel grid).
+/// Handles Pitch Black / dark monochrome covers, light/silver monochrome covers,
+/// dark-moody jewel-tone covers, and full-spectrum vivid art in < 60µs off the UI thread.
 pub fn extract_palette_from_color_image(img: &ColorImage) -> AlbumPalette {
     let [w, h] = img.size;
     if w == 0 || h == 0 {
@@ -430,7 +431,7 @@ pub fn extract_palette_from_color_image(img: &ColorImage) -> AlbumPalette {
     }
 
     const GRID: usize = 32;
-    const BINS: usize = 24;
+    const BINS: usize = 36; // 10° per bin for crisp jewel-tone hue separation
 
     #[derive(Clone, Copy, Default)]
     struct HueBin {
@@ -443,6 +444,10 @@ pub fn extract_palette_from_color_image(img: &ColorImage) -> AlbumPalette {
 
     let mut bins = [HueBin::default(); BINS];
     let mut total_weight = 0.0f32;
+    let mut valid_pixels = 0usize;
+    let mut vibrant_pixels = 0usize;
+    let mut lum_sum = 0.0f32;
+    let mut sat_sum = 0.0f32;
 
     let sample_x = w.min(GRID);
     let sample_y = h.min(GRID);
@@ -458,16 +463,23 @@ pub fn extract_palette_from_color_image(img: &ColorImage) -> AlbumPalette {
             }
 
             let (hue, sat, light) = theme::rgb_to_hsl(r, g, b);
-            // Ignore muddy near-blacks, washed-out near-whites, and flat grays.
-            if light < 0.12 || light > 0.90 || sat < 0.15 {
+            valid_pixels += 1;
+            lum_sum += light;
+            sat_sum += sat;
+
+            // Ignore pure/near-black noise, clipped near-whites, and flat grays from hue bins.
+            if light < 0.09 || light > 0.92 || sat < 0.14 {
                 continue;
+            }
+            if sat >= 0.22 && (0.12..=0.88).contains(&light) {
+                vibrant_pixels += 1;
             }
 
             let vibrance_weight =
-                0.28 + 0.72 * (1.0 - ((light - 0.52) / 0.42).abs().clamp(0.0, 1.0));
-            let score = sat.powf(1.6) * vibrance_weight;
+                0.26 + 0.74 * (1.0 - ((light - 0.50) / 0.44).abs().clamp(0.0, 1.0));
+            let score = sat.powf(1.55) * vibrance_weight;
 
-            let bin_idx = ((hue / 15.0).floor() as usize) % BINS;
+            let bin_idx = ((hue / 10.0).floor() as usize) % BINS;
             let rad = hue * (PI / 180.0);
             let bin = &mut bins[bin_idx];
             bin.weight += score;
@@ -479,16 +491,36 @@ pub fn extract_palette_from_color_image(img: &ColorImage) -> AlbumPalette {
         }
     }
 
-    // Monochrome / grayscale / near-empty fallback -> crisp default crimson-coral.
-    if total_weight < 0.35 {
+    if valid_pixels == 0 {
         return AlbumPalette::default_studio();
     }
 
-    // Smooth bin scores across immediate neighbors so hues near a 15° boundary aren't split.
+    let avg_lum = lum_sum / valid_pixels as f32;
+    let avg_sat = sat_sum / valid_pixels as f32;
+    let vibrant_ratio = vibrant_pixels as f32 / valid_pixels as f32;
+
+    // 1. Pitch Black / Very Dark / Dark Monochrome covers -> genuine Pitch Black studio palette!
+    if (avg_lum < 0.16 && vibrant_ratio < 0.18)
+        || (total_weight < 0.35 && avg_lum < 0.32)
+        || (avg_sat < 0.10 && avg_lum < 0.32)
+    {
+        return AlbumPalette::pitch_black();
+    }
+
+    // 2. Light / White / Silver monochrome covers -> sleek Graphite Platinum studio palette!
+    if total_weight < 0.35 || (avg_sat < 0.12 && vibrant_ratio < 0.15) {
+        return AlbumPalette::graphite_platinum();
+    }
+
+    // Smooth bin scores across immediate 10° neighbors so boundary hues aren't fragmented.
     let smoothed_score = |idx: usize| -> f32 {
         let prev = (idx + BINS - 1) % BINS;
         let next = (idx + 1) % BINS;
-        bins[idx].weight + 0.38 * bins[prev].weight + 0.38 * bins[next].weight
+        let prev2 = (idx + BINS - 2) % BINS;
+        let next2 = (idx + 2) % BINS;
+        bins[idx].weight
+            + 0.42 * (bins[prev].weight + bins[next].weight)
+            + 0.14 * (bins[prev2].weight + bins[next2].weight)
     };
 
     let mut best_bin = 0usize;
@@ -527,22 +559,25 @@ pub fn extract_palette_from_color_image(img: &ColorImage) -> AlbumPalette {
     };
 
     let (p_hue, p_sat_raw, p_light_raw, _) = extract_cluster(best_bin);
-    // Clamp primary HSL saturation to [0.58, 0.88] and lightness to [0.52, 0.68] for crisp dark-UI pop.
-    let p_sat = p_sat_raw.clamp(0.58, 0.88);
-    let p_light = p_light_raw.clamp(0.52, 0.68);
+    // Preserve warm sepia/bronze restraint while keeping jewel tones (ruby, amber, emerald, teal,
+    // cobalt, indigo, violet, magenta) crisp and luminous on dark surfaces.
+    let is_warm_bronze = (18.0..=48.0).contains(&p_hue) && p_sat_raw < 0.50;
+    let sat_floor = if is_warm_bronze { 0.46 } else { 0.58 };
+    let p_sat = p_sat_raw.clamp(sat_floor, 0.90);
+    let p_light = p_light_raw.clamp(0.51, 0.68);
     let primary = theme::hsl_to_rgb(p_hue, p_sat, p_light);
 
-    // Look for a distinct secondary peak at least 30° (2 bins) away with meaningful presence.
+    // Look for a distinct secondary peak at least 30° (3 bins) away with meaningful presence.
     let mut second_bin = None;
     let mut second_score = 0.0f32;
     for i in 0..BINS {
         let raw_dist = i.abs_diff(best_bin);
         let dist = raw_dist.min(BINS - raw_dist);
-        if dist < 2 {
+        if dist < 3 {
             continue;
         }
         let sc = smoothed_score(i);
-        if sc > second_score && sc >= best_score * 0.22 {
+        if sc > second_score && sc >= best_score * 0.20 {
             second_score = sc;
             second_bin = Some(i);
         }
@@ -552,19 +587,21 @@ pub fn extract_palette_from_color_image(img: &ColorImage) -> AlbumPalette {
         let (s_hue, s_sat_raw, s_light_raw, _) = extract_cluster(sb);
         theme::hsl_to_rgb(
             s_hue,
-            s_sat_raw.clamp(0.50, 0.82),
-            s_light_raw.clamp(0.54, 0.70),
+            s_sat_raw.clamp(0.48, 0.84),
+            s_light_raw.clamp(0.53, 0.70),
         )
     } else {
-        // Harmonious analogous companion tint shifted +30°.
+        // Harmonious analogous companion tint shifted +28°.
         theme::hsl_to_rgb(
-            (p_hue + 30.0) % 360.0,
-            (p_sat * 0.88).clamp(0.48, 0.78),
-            (p_light + 0.05).clamp(0.55, 0.72),
+            (p_hue + 28.0) % 360.0,
+            (p_sat * 0.88).clamp(0.46, 0.78),
+            (p_light + 0.05).clamp(0.54, 0.72),
         )
     };
 
-    AlbumPalette::from_primary(primary, secondary)
+    // Deepen canvas & chrome wash subtly for moody, dark-toned chromatic album covers.
+    let darkness_mood = ((0.34 - avg_lum) / 0.22).clamp(0.0, 1.0);
+    AlbumPalette::from_primary_with_mood(primary, secondary, darkness_mood)
 }
 
 // ============================================================================
@@ -579,6 +616,33 @@ fn pick_demo_colors(tag: &str) -> ([f32; 3], [f32; 3], [f32; 3], u32) {
     let style = (hash >> 3) % 3;
 
     // Vivid semantic demo palettes so active album covers unmistakably drive the entire UI theme.
+    if lower.contains("black") || lower.contains("void") || lower.contains("noir") {
+        // Genuine Pitch Black monochrome vinyl cover
+        return (
+            [4.0, 4.0, 6.0],
+            [14.0, 14.0, 18.0],
+            [42.0, 44.0, 52.0],
+            0,
+        );
+    }
+    if lower.contains("silver") || lower.contains("platinum") || lower.contains("mono") {
+        // Sleek Silver / White monochrome architectural cover
+        return (
+            [116.0, 118.0, 124.0],
+            [188.0, 192.0, 200.0],
+            [236.0, 238.0, 244.0],
+            2,
+        );
+    }
+    if lower.contains("teal") {
+        // Deep Studio Teal
+        return (
+            [8.0, 38.0, 44.0],
+            [18.0, 196.0, 196.0],
+            [112.0, 242.0, 236.0],
+            1,
+        );
+    }
     if lower.contains("indigo") || lower.contains("cobalt") || lower.contains("midnight") {
         // Electric Cobalt / Indigo
         return (
@@ -856,14 +920,46 @@ mod tests {
             "expected amber gold primary, got {:?}",
             amber.primary
         );
+
+        // Teal cover -> cyan/teal dominant primary
+        let teal = extract_palette_from_color_image(&generate_demo_cover("teal_wave", 64));
+        assert!(
+            teal.primary.g() > teal.primary.r() + 40 && teal.primary.b() > teal.primary.r() + 40,
+            "expected teal primary, got {:?}",
+            teal.primary
+        );
+
+        // Pitch Black demo cover -> Pitch Black studio palette (not crimson!)
+        let black = extract_palette_from_color_image(&generate_demo_cover("black_void", 64));
+        assert_eq!(black, AlbumPalette::pitch_black());
+
+        // Silver demo cover -> Graphite Platinum studio palette (not crimson!)
+        let silver = extract_palette_from_color_image(&generate_demo_cover("silver_mono", 64));
+        assert_eq!(silver, AlbumPalette::graphite_platinum());
     }
 
     #[test]
-    fn monochrome_cover_falls_back_to_default_studio_crimson() {
-        let gray_pixels = vec![128u8; 64 * 64 * 4];
-        let img = ColorImage::from_rgba_unmultiplied([64, 64], &gray_pixels);
-        let pal = extract_palette_from_color_image(&img);
-        assert_eq!(pal.primary, theme::ACCENT);
+    fn dark_and_light_monochrome_covers_produce_black_and_platinum_palettes() {
+        // Near-black cover -> Pitch Black palette (#040406 canvas, #E6E8EF primary)
+        let mut dark_rgba = Vec::with_capacity(64 * 64 * 4);
+        for _ in 0..(64 * 64) {
+            dark_rgba.extend_from_slice(&[10, 10, 14, 255]);
+        }
+        let dark_img = ColorImage::from_rgba_unmultiplied([64, 64], &dark_rgba);
+        let dark_pal = extract_palette_from_color_image(&dark_img);
+        assert_eq!(dark_pal, AlbumPalette::pitch_black());
+        assert_eq!(dark_pal.bg_canvas, egui::Color32::from_rgb(0x04, 0x04, 0x06));
+        assert_eq!(dark_pal.primary, egui::Color32::from_rgb(0xE6, 0xE8, 0xEF));
+
+        // Light silver/white monochrome cover -> Graphite Platinum palette (#D4D8E4 primary)
+        let mut light_rgba = Vec::with_capacity(64 * 64 * 4);
+        for _ in 0..(64 * 64) {
+            light_rgba.extend_from_slice(&[206, 208, 212, 255]);
+        }
+        let light_img = ColorImage::from_rgba_unmultiplied([64, 64], &light_rgba);
+        let light_pal = extract_palette_from_color_image(&light_img);
+        assert_eq!(light_pal, AlbumPalette::graphite_platinum());
+        assert_eq!(light_pal.primary, egui::Color32::from_rgb(0xD4, 0xD8, 0xE4));
     }
 
     #[test]

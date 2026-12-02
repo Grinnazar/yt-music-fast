@@ -46,6 +46,8 @@ pub enum Icon {
     Verified,
     ChevronDown,
     ChevronUp,
+    Check,
+    Download,
 }
 
 /// Paint a crisp vector icon inside `rect` using `color`.
@@ -470,6 +472,37 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                     pos2(c.x - dx, c.y + dy),
                     pos2(c.x, c.y - dy),
                     pos2(c.x + dx, c.y + dy),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Check => {
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - s * 0.28, c.y + s * 0.02),
+                    pos2(c.x - s * 0.06, c.y + s * 0.24),
+                    pos2(c.x + s * 0.30, c.y - s * 0.22),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Download => {
+            // Crisp downward arrow + tray bar
+            painter.line_segment([pos2(c.x, c.y - s * 0.34), pos2(c.x, c.y + s * 0.12)], stroke);
+            painter.line_segment(
+                [pos2(c.x - s * 0.20, c.y - s * 0.04), pos2(c.x, c.y + s * 0.14)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x + s * 0.20, c.y - s * 0.04), pos2(c.x, c.y + s * 0.14)],
+                stroke,
+            );
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - s * 0.32, c.y + s * 0.20),
+                    pos2(c.x - s * 0.32, c.y + s * 0.34),
+                    pos2(c.x + s * 0.32, c.y + s * 0.34),
+                    pos2(c.x + s * 0.32, c.y + s * 0.20),
                 ],
                 stroke,
             ));

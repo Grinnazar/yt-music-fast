@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Resona
+GenericName=Music Player
+Comment=Native YouTube Music Studio
+Exec=resona
+Icon=resona
+StartupWMClass=resona
+Categories=AudioVideo;Audio;Music;Player;
+Keywords=YouTube;Music;Audio;Streaming;Player;Lyrics;
+Terminal=false
+StartupNotify=true

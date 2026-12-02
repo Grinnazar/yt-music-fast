@@ -8,11 +8,17 @@ use ytm_core::{SessionData, YtmError};
 
 pub const YTM_ORIGIN: &str = "https://music.youtube.com";
 
-/// Returns the application configuration directory (`ProjectDirs::from("io", "ytmusicfast", "yt-music-fast")`).
+/// Returns the application configuration directory (`ProjectDirs::from("io", "resona", "resona")`).
 pub fn config_dir() -> Result<PathBuf, YtmError> {
-    ProjectDirs::from("io", "ytmusicfast", "yt-music-fast")
+    ProjectDirs::from("io", "resona", "resona")
         .map(|dirs| dirs.config_dir().to_path_buf())
         .ok_or_else(|| YtmError::Io("unable to resolve application config directory".into()))
+}
+
+/// Returns the legacy pre-rebrand configuration directory (`yt-music-fast`) for seamless session migration.
+pub fn legacy_config_dir() -> Option<PathBuf> {
+    ProjectDirs::from("io", "ytmusicfast", "yt-music-fast")
+        .map(|dirs| dirs.config_dir().to_path_buf())
 }
 
 /// Returns the default `session.json` file path.
@@ -20,10 +26,47 @@ pub fn session_file_path() -> Result<PathBuf, YtmError> {
     Ok(config_dir()?.join("session.json"))
 }
 
-/// Loads persisted `SessionData` from the default `session.json` path, if present.
+/// Returns the legacy `yt-music-fast/session.json` file path, if resolvable.
+pub fn legacy_session_file_path() -> Option<PathBuf> {
+    legacy_config_dir().map(|dir| dir.join("session.json"))
+}
+
+/// Loads persisted `SessionData` from the default `session.json` path, falling back to
+/// the legacy `yt-music-fast/session.json` path and migrating it forward if found.
 pub fn load_session_from_disk() -> Result<Option<SessionData>, YtmError> {
-    let path = session_file_path()?;
-    load_session_from_path(&path)
+    let primary = session_file_path()?;
+    let legacy = legacy_session_file_path();
+    load_session_with_fallback(&primary, legacy.as_deref())
+}
+
+/// Loads `SessionData` from `primary`, or falls back to `legacy` (and migrates it into `primary`).
+pub fn load_session_with_fallback(
+    primary: &Path,
+    legacy: Option<&Path>,
+) -> Result<Option<SessionData>, YtmError> {
+    if let Some(session) = load_session_from_path(primary)? {
+        return Ok(Some(session));
+    }
+    if let Some(legacy_path) = legacy {
+        if legacy_path != primary {
+            if let Some(session) = load_session_from_path(legacy_path)? {
+                if let Err(err) = save_session_to_path(primary, &session) {
+                    tracing::warn!(
+                        error = %err,
+                        "loaded legacy yt-music-fast session but failed to migrate to resona config dir"
+                    );
+                } else {
+                    tracing::info!(
+                        from = %legacy_path.display(),
+                        to = %primary.display(),
+                        "migrated saved YouTube Music session to Resona config directory"
+                    );
+                }
+                return Ok(Some(session));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Loads persisted `SessionData` from an explicit path, returning `Ok(None)` if missing.
@@ -97,10 +140,16 @@ fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), YtmError> {
     Ok(())
 }
 
-/// Deletes the default `session.json` file if it exists.
+/// Deletes the default `session.json` file (and any legacy `yt-music-fast` copy) if present.
 pub fn delete_session_on_disk() -> Result<(), YtmError> {
     let path = session_file_path()?;
-    delete_session_at_path(&path)
+    delete_session_at_path(&path)?;
+    if let Some(legacy) = legacy_session_file_path() {
+        if legacy != path {
+            let _ = delete_session_at_path(&legacy);
+        }
+    }
+    Ok(())
 }
 
 /// Deletes a session file at `path`, ignoring `NotFound`.
@@ -834,4 +883,39 @@ fn parse_raw_cookie_input(s: &str) -> ExtractedHeaders {
         out.cookie = Some(single_line);
     }
     out
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    #[test]
+    fn loads_and_migrates_legacy_session_into_resona_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "resona-auth-migrate-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let legacy_path = base.join("yt-music-fast").join("session.json");
+        let primary_path = base.join("resona").join("session.json");
+
+        let legacy_session = SessionData {
+            cookie: "SAPISID=test123; __Secure-3PAPISID=test456".into(),
+            auth_user: "0".into(),
+            page_id: None,
+            account: None,
+        };
+        save_session_to_path(&legacy_path, &legacy_session).expect("save legacy session");
+        assert!(!primary_path.exists());
+
+        let loaded = load_session_with_fallback(&primary_path, Some(&legacy_path))
+            .expect("load with fallback")
+            .expect("session should be found from legacy path");
+        assert_eq!(loaded.cookie, legacy_session.cookie);
+        assert!(primary_path.exists(), "session should be migrated to new path");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

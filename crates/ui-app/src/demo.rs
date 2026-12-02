@@ -16,6 +16,7 @@ pub enum DemoView {
     Karaoke,
     Artist,
     Auth,
+    Style,
 }
 
 impl DemoView {
@@ -28,6 +29,7 @@ impl DemoView {
             "karaoke" | "lyrics" => Some(Self::Karaoke),
             "artist" => Some(Self::Artist),
             "auth" | "login" | "signin" => Some(Self::Auth),
+            "style" | "theme" | "styles" => Some(Self::Style),
             _ => None,
         }
     }
@@ -42,7 +44,10 @@ pub enum DemoCover {
     Crimson,
     Magenta,
     Cyan,
+    Teal,
     Violet,
+    Black,
+    Silver,
 }
 
 impl DemoCover {
@@ -53,8 +58,11 @@ impl DemoCover {
             "amber" | "gold" | "orange" => Some(Self::Amber),
             "crimson" | "coral" | "red" => Some(Self::Crimson),
             "magenta" | "pink" => Some(Self::Magenta),
-            "cyan" | "teal" => Some(Self::Cyan),
+            "cyan" => Some(Self::Cyan),
+            "teal" => Some(Self::Teal),
             "violet" | "purple" | "amethyst" => Some(Self::Violet),
+            "black" | "noir" | "amoled" => Some(Self::Black),
+            "silver" | "mono" | "platinum" | "white" => Some(Self::Silver),
             _ => None,
         }
     }
@@ -67,7 +75,10 @@ impl DemoCover {
             Self::Crimson => "demo://crimson_analog_overdrive",
             Self::Magenta => "demo://magenta_neon_pulse",
             Self::Cyan => "demo://cyan_nocturne_city",
+            Self::Teal => "demo://teal_deep_wave",
             Self::Violet => "demo://violet_nora_starlight",
+            Self::Black => "demo://black_void_monolith",
+            Self::Silver => "demo://silver_platinum_edition",
         }
     }
 }

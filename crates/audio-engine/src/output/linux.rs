@@ -108,7 +108,7 @@ impl PulseSimpleBackend {
             let mut err: c_int = 0;
             let handle = pa_simple_new(
                 ptr::null(),
-                c"YT Music Fast".as_ptr(),
+                c"Resona".as_ptr(),
                 PA_STREAM_PLAYBACK,
                 ptr::null(),
                 c"Playback".as_ptr(),

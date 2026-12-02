@@ -85,11 +85,11 @@ impl OsMediaControls {
 
         // MPRIS2 spec recommends unique instance suffixes so multiple instances/tests never clash.
         let instance_id = MPRIS_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dbus_name = format!("yt_music_fast.instance{}_{}", std::process::id(), instance_id);
+        let dbus_name = format!("resona.instance{}_{}", std::process::id(), instance_id);
 
         let config = PlatformConfig {
             dbus_name: &dbus_name,
-            display_name: "YT Music Fast",
+            display_name: "Resona",
             hwnd,
         };
 

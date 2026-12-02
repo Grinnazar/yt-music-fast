@@ -1,0 +1,33 @@
+// Resona Windows application icon and version resource.
+// Compiles cleanly with x86_64-w64-mingw32-windres, llvm-windres, GNU windres, and MSVC rc.exe
+// with zero external header dependencies.
+
+1 ICON "../../assets/icons/resona.ico"
+
+1 VERSIONINFO
+FILEVERSION     0,2,0,0
+PRODUCTVERSION  0,2,0,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x1L
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "Grinnazar\0"
+            VALUE "FileDescription",  "Resona — Native YouTube Music Studio\0"
+            VALUE "FileVersion",      "0.2.0.0\0"
+            VALUE "InternalName",     "resona\0"
+            VALUE "OriginalFilename", "resona.exe\0"
+            VALUE "ProductName",      "Resona\0"
+            VALUE "ProductVersion",   "0.2.0.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

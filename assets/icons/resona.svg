@@ -1,0 +1,174 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- True macOS / Win11 / GNOME continuous-curvature squircle (464x464, x:24..488) -->
+    <clipPath id="squircle-clip">
+      <path d="M 148,24 L 364,24 C 436,24 488,76 488,148 L 488,364 C 488,436 436,488 364,488 L 148,488 C 76,488 24,436 24,364 L 24,148 C 24,76 76,24 148,24 Z"/>
+    </clipPath>
+
+    <!-- Rich obsidian-to-deep-plum backdrop (smooth multi-stop to avoid banding) -->
+    <linearGradient id="bg-grad" x1="14%" y1="4%" x2="86%" y2="96%">
+      <stop offset="0%" stop-color="#221436"/>
+      <stop offset="28%" stop-color="#170E27"/>
+      <stop offset="62%" stop-color="#0E091A"/>
+      <stop offset="100%" stop-color="#07050E"/>
+    </linearGradient>
+
+    <!-- Luminous crimson-coral ambient core bloom behind emblem -->
+    <radialGradient id="core-bloom" cx="44%" cy="50%" r="50%" fx="40%" fy="47%">
+      <stop offset="0%" stop-color="#FF295D" stop-opacity="0.38"/>
+      <stop offset="38%" stop-color="#CC144E" stop-opacity="0.16"/>
+      <stop offset="75%" stop-color="#4A0A2A" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#0A0612" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Cool deep-violet studio rim glow (top-right) -->
+    <radialGradient id="plum-accent" cx="84%" cy="15%" r="56%">
+      <stop offset="0%" stop-color="#9042FF" stop-opacity="0.24"/>
+      <stop offset="48%" stop-color="#521C8C" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#0A0612" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle bottom-left warm plum bounce light -->
+    <radialGradient id="bottom-bounce" cx="18%" cy="88%" r="48%">
+      <stop offset="0%" stop-color="#B81652" stop-opacity="0.15"/>
+      <stop offset="60%" stop-color="#3C0A24" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#07050E" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Top studio glass sheen -->
+    <linearGradient id="top-sheen" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.13"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.025"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Outer glass rim stroke -->
+    <linearGradient id="rim-stroke" x1="12%" y1="4%" x2="88%" y2="96%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="32%" stop-color="#FF7896" stop-opacity="0.20"/>
+      <stop offset="68%" stop-color="#9A5CFF" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.07"/>
+    </linearGradient>
+
+    <!-- Prism upper main facet (luminous coral -> vibrant crimson -> rose) -->
+    <linearGradient id="prism-upper" x1="8%" y1="6%" x2="92%" y2="88%">
+      <stop offset="0%" stop-color="#FF8C68"/>
+      <stop offset="42%" stop-color="#FF3860"/>
+      <stop offset="100%" stop-color="#E61758"/>
+    </linearGradient>
+
+    <!-- Prism lower sculpted facet (cleanly split at horizontal centerline y=256) -->
+    <linearGradient id="prism-lower" x1="10%" y1="10%" x2="95%" y2="95%">
+      <stop offset="0%" stop-color="#E51A52"/>
+      <stop offset="55%" stop-color="#C40F4A"/>
+      <stop offset="100%" stop-color="#8F093D"/>
+    </linearGradient>
+
+    <!-- Prism crisp specular top-left bevel -->
+    <linearGradient id="prism-bevel" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFE1D4" stop-opacity="0.80"/>
+      <stop offset="40%" stop-color="#FF8BA0" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#FF2E5B" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Inner acoustic glass core highlight -->
+    <linearGradient id="inner-core" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="55%" stop-color="#FF9EB0" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#1A0820" stop-opacity="0.24"/>
+    </linearGradient>
+
+    <!-- Inner resonance wave arc -->
+    <linearGradient id="wave-inner" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#FFBCA6"/>
+      <stop offset="45%" stop-color="#FF4772"/>
+      <stop offset="100%" stop-color="#DF1960"/>
+    </linearGradient>
+
+    <!-- Outer resonance wave arc -->
+    <linearGradient id="wave-outer" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#FF97A6"/>
+      <stop offset="48%" stop-color="#FF3A73"/>
+      <stop offset="100%" stop-color="#B81B70"/>
+    </linearGradient>
+
+    <!-- Clip for clean prism lower facet split -->
+    <clipPath id="prism-clip">
+      <path d="M 142,140 L 288,236 C 302,245 302,267 288,276 L 142,372 C 127,382 112,371 112,354 L 112,158 C 112,141 127,130 142,140 Z"/>
+    </clipPath>
+
+    <!-- Elevation shadow under squircle (tight so never clips canvas bounds) -->
+    <filter id="icon-drop" x="-8%" y="-8%" width="116%" height="120%">
+      <feDropShadow dx="0" dy="5" stdDeviation="6.5" flood-color="#000000" flood-opacity="0.48"/>
+    </filter>
+
+    <!-- Soft luminous crimson aura behind emblem -->
+    <filter id="neon-glow" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="16"/>
+    </filter>
+
+    <!-- Sculpted shadow beneath main emblem -->
+    <filter id="emblem-shadow" x="-22%" y="-22%" width="144%" height="144%">
+      <feDropShadow dx="0" dy="9" stdDeviation="12" flood-color="#05020A" flood-opacity="0.68"/>
+    </filter>
+  </defs>
+
+  <!-- Squircle body with subtle drop shadow -->
+  <g filter="url(#icon-drop)">
+    <path d="M 148,24 L 364,24 C 436,24 488,76 488,148 L 488,364 C 488,436 436,488 364,488 L 148,488 C 76,488 24,436 24,364 L 24,148 C 24,76 76,24 148,24 Z" fill="url(#bg-grad)"/>
+  </g>
+
+  <!-- Clipped studio interior -->
+  <g clip-path="url(#squircle-clip)">
+    <!-- Layered ambient studio lighting -->
+    <rect x="0" y="0" width="512" height="512" fill="url(#core-bloom)"/>
+    <rect x="0" y="0" width="512" height="512" fill="url(#plum-accent)"/>
+    <rect x="0" y="0" width="512" height="512" fill="url(#bottom-bounce)"/>
+
+    <!-- Subtle audiophile harmonic reticle rings centered on acoustic emitter -->
+    <circle cx="244" cy="256" r="144" fill="none" stroke="#FFFFFF" stroke-opacity="0.045" stroke-width="1.5"/>
+    <circle cx="244" cy="256" r="206" fill="none" stroke="#FFFFFF" stroke-opacity="0.03" stroke-width="1.5"/>
+
+    <!-- Top glass dome sheen -->
+    <ellipse cx="256" cy="34" rx="228" ry="112" fill="url(#top-sheen)"/>
+
+    <!-- Soft neon glow halo behind emblem -->
+    <g filter="url(#neon-glow)" opacity="0.52">
+      <path d="M 142,140 L 288,236 C 302,245 302,267 288,276 L 142,372 C 127,382 112,371 112,354 L 112,158 C 112,141 127,130 142,140 Z" fill="#FF295D"/>
+      <path d="M 305.1,192.7 A 88,88 0 0 1 305.1,319.3" fill="none" stroke="#FF3A6E" stroke-width="28" stroke-linecap="round"/>
+      <path d="M 340.4,149.0 A 144,144 0 0 1 340.4,363.0" fill="none" stroke="#E81E68" stroke-width="24" stroke-linecap="round"/>
+    </g>
+
+    <!-- Main Emblem: Faceted Play/R Prism + Harmonic Resonance Wave Arcs -->
+    <g filter="url(#emblem-shadow)">
+      <!-- Faceted Play Prism -->
+      <g clip-path="url(#prism-clip)">
+        <!-- Upper sunlit coral-crimson facet -->
+        <rect x="108" y="132" width="200" height="252" fill="url(#prism-upper)"/>
+        <!-- Clean horizontal precision fold along exact symmetry axis y=256 -->
+        <polygon points="112,256 306,256 306,384 112,384" fill="url(#prism-lower)"/>
+        <!-- Subtle acoustic crystal inner facet (coaxial geometric depth) -->
+        <polygon points="150,192 246,256 150,256" fill="#FFFFFF" opacity="0.16"/>
+        <polygon points="150,256 246,256 150,320" fill="#180518" opacity="0.22"/>
+        <!-- Crisp specular ridge along centerline -->
+        <line x1="112" y1="256" x2="298" y2="256" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1.5"/>
+      </g>
+
+      <!-- Precision specular edge highlight around upper-left prism bevel -->
+      <path d="M 142,140 L 288,236 C 296,241 299,248 299,256 C 295,250 291,246 284,241 L 140,147 C 129,140 118,147 118,159 L 118,353 C 118,362 123,368 130,370 C 119,372 112,364 112,354 L 112,158 C 112,141 127,130 142,140 Z" fill="url(#prism-bevel)"/>
+
+      <!-- Inner Acoustic Resonance Wave Arc (cx=244, cy=256, r=88, +-46 deg) -->
+      <path d="M 305.1,192.7 A 88,88 0 0 1 305.1,319.3" fill="none" stroke="url(#wave-inner)" stroke-width="27" stroke-linecap="round"/>
+      <!-- Specular glass sheen on upper curve of inner arc -->
+      <path d="M 306.5,194.8 A 86,86 0 0 1 329.5,248" fill="none" stroke="#FFE6DC" stroke-opacity="0.34" stroke-width="4" stroke-linecap="round"/>
+
+      <!-- Outer Acoustic Resonance Wave Arc (cx=244, cy=256, r=144, +-48 deg) -->
+      <path d="M 340.4,149.0 A 144,144 0 0 1 340.4,363.0" fill="none" stroke="url(#wave-outer)" stroke-width="25" stroke-linecap="round"/>
+      <!-- Specular glass sheen on upper curve of outer arc -->
+      <path d="M 341.8,151.4 A 142,142 0 0 1 384.5,244" fill="none" stroke="#FFD6DE" stroke-opacity="0.26" stroke-width="3.5" stroke-linecap="round"/>
+    </g>
+  </g>
+
+  <!-- Crisp inner glass rim border -->
+  <path d="M 148,25.5 L 364,25.5 C 435.2,25.5 486.5,76.8 486.5,148 L 486.5,364 C 486.5,435.2 435.2,486.5 364,486.5 L 148,486.5 C 76.8,486.5 25.5,435.2 25.5,364 L 25.5,148 C 25.5,76.8 76.8,25.5 148,25.5 Z" fill="none" stroke="url(#rim-stroke)" stroke-width="3"/>
+</svg>

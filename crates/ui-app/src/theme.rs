@@ -1,5 +1,5 @@
 use std::f32::consts::{FRAC_PI_2, PI};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,6 +9,7 @@ use egui::{
     IconData, Margin, Painter, Pos2, Rect, Response, RichText, Shape, Stroke, StrokeKind, Style,
     TextStyle, Ui, Vec2, Visuals, pos2,
 };
+use serde::{Deserialize, Serialize};
 
 // ============================================================================
 // Obsidian Studio Dark Base Constants
@@ -218,7 +219,7 @@ impl Default for AlbumPalette {
 }
 
 impl AlbumPalette {
-    /// Default studio obsidian + crimson-coral palette (used when idle or monochrome fallback).
+    /// Default studio obsidian + crimson-coral palette (used when idle or Obsidian Crimson style).
     pub const fn default_studio() -> Self {
         Self {
             primary: ACCENT,
@@ -236,14 +237,81 @@ impl AlbumPalette {
         }
     }
 
+    /// Genuine Pitch Black / dark monochrome palette for black or very dark album covers.
+    pub const fn pitch_black() -> Self {
+        Self {
+            primary: Color32::from_rgb(0xE6, 0xE8, 0xEF),
+            primary_hover: Color32::WHITE,
+            primary_soft: Color32::from_rgb(0x1B, 0x1C, 0x24),
+            secondary: Color32::from_rgb(0x9E, 0xA4, 0xB4),
+            glow: Color32::from_rgba_premultiplied(24, 25, 28, 28),
+            bg_canvas: Color32::from_rgb(0x04, 0x04, 0x06),
+            bg_sidebar: Color32::from_rgb(0x09, 0x09, 0x0D),
+            bg_surface: Color32::from_rgb(0x11, 0x11, 0x17),
+            bg_hover: Color32::from_rgb(0x1A, 0x1A, 0x22),
+            border_subtle: Color32::from_rgb(0x20, 0x20, 0x2A),
+            border_strong: Color32::from_rgb(0x32, 0x32, 0x40),
+            on_primary: Color32::from_rgb(0x07, 0x07, 0x0A),
+        }
+    }
+
+    /// True AMOLED Pitch Black preset (`#000000` canvas, `#08080A` chrome, crisp white accent).
+    pub const fn amoled_pitch_black() -> Self {
+        Self {
+            primary: Color32::from_rgb(0xF2, 0xF4, 0xF8),
+            primary_hover: Color32::WHITE,
+            primary_soft: Color32::from_rgb(0x19, 0x1A, 0x20),
+            secondary: Color32::from_rgb(0xA6, 0xAC, 0xBA),
+            glow: Color32::from_rgba_premultiplied(20, 21, 24, 24),
+            bg_canvas: Color32::from_rgb(0x00, 0x00, 0x00),
+            bg_sidebar: Color32::from_rgb(0x08, 0x08, 0x0A),
+            bg_surface: Color32::from_rgb(0x10, 0x10, 0x14),
+            bg_hover: Color32::from_rgb(0x19, 0x19, 0x1F),
+            border_subtle: Color32::from_rgb(0x1F, 0x1F, 0x27),
+            border_strong: Color32::from_rgb(0x30, 0x30, 0x3C),
+            on_primary: Color32::from_rgb(0x05, 0x05, 0x07),
+        }
+    }
+
+    /// Sleek Graphite Platinum dark-studio palette for light/white/silver monochrome covers.
+    pub const fn graphite_platinum() -> Self {
+        Self {
+            primary: Color32::from_rgb(0xD4, 0xD8, 0xE4),
+            primary_hover: Color32::from_rgb(0xEC, 0xEF, 0xF7),
+            primary_soft: Color32::from_rgb(0x23, 0x27, 0x32),
+            secondary: Color32::from_rgb(0x9A, 0xA3, 0xB8),
+            glow: Color32::from_rgba_premultiplied(32, 34, 40, 36),
+            bg_canvas: Color32::from_rgb(0x0D, 0x0E, 0x12),
+            bg_sidebar: Color32::from_rgb(0x13, 0x15, 0x1B),
+            bg_surface: Color32::from_rgb(0x1B, 0x1E, 0x26),
+            bg_hover: Color32::from_rgb(0x25, 0x29, 0x34),
+            border_subtle: Color32::from_rgb(0x2B, 0x30, 0x3D),
+            border_strong: Color32::from_rgb(0x3F, 0x46, 0x57),
+            on_primary: Color32::from_rgb(0x0B, 0x0C, 0x10),
+        }
+    }
+
     /// Synthesizes a cohesive, dark-studio-tuned palette from extracted `primary` and `secondary` hues.
+    #[allow(dead_code)]
     pub fn from_primary(primary: Color32, secondary: Color32) -> Self {
+        Self::from_primary_with_mood(primary, secondary, 0.0)
+    }
+
+    /// Synthesizes a dark-studio palette with optional `darkness` mood (`0.0..=1.0`) for moody covers.
+    pub fn from_primary_with_mood(primary: Color32, secondary: Color32, darkness: f32) -> Self {
+        let d = darkness.clamp(0.0, 1.0);
         let (ph, ps, pl) = rgb_to_hsl(primary.r(), primary.g(), primary.b());
         let primary_hover = hsl_to_rgb(ph, (ps + 0.04).min(0.95), (pl + 0.075).min(0.78));
-        let bg_canvas = blend_rgb(BG_CANVAS, primary, 0.12);
-        let bg_sidebar = blend_rgb(BG_CHROME, primary, 0.09);
-        let bg_surface = blend_rgb(BG_SURFACE, primary, 0.085);
-        let bg_hover = blend_rgb(BG_ELEVATED, primary, 0.125);
+
+        let base_canvas = blend_rgb(BG_CANVAS, Color32::from_rgb(0x06, 0x07, 0x0A), d * 0.72);
+        let base_chrome = blend_rgb(BG_CHROME, Color32::from_rgb(0x0B, 0x0C, 0x10), d * 0.65);
+        let base_surface = blend_rgb(BG_SURFACE, Color32::from_rgb(0x12, 0x14, 0x1B), d * 0.55);
+        let base_elevated = blend_rgb(BG_ELEVATED, Color32::from_rgb(0x1A, 0x1D, 0x26), d * 0.45);
+
+        let bg_canvas = blend_rgb(base_canvas, primary, 0.12 + d * 0.035);
+        let bg_sidebar = blend_rgb(base_chrome, primary, 0.09 + d * 0.02);
+        let bg_surface = blend_rgb(base_surface, primary, 0.085 + d * 0.015);
+        let bg_hover = blend_rgb(base_elevated, primary, 0.125 + d * 0.015);
         let border_subtle = blend_rgb(BORDER_SUBTLE, primary, 0.16);
         let border_strong = blend_rgb(BORDER_STRONG, primary, 0.24);
         let primary_soft = blend_rgb(bg_canvas, primary, 0.24);
@@ -297,6 +365,207 @@ impl AlbumPalette {
     pub fn secondary_alpha(&self, alpha: u8) -> Color32 {
         with_alpha(self.secondary, alpha)
     }
+}
+
+// ============================================================================
+// User-Selectable Theme Styles & Persistent Settings (`settings.json`)
+// ============================================================================
+
+/// User-selectable color theme style (Auto album-art adaptation or locked studio preset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemeStyle {
+    #[default]
+    AutoAlbum,
+    PitchBlack,
+    Monochrome,
+    ObsidianCrimson,
+    MidnightBlue,
+    EmeraldNight,
+    WarmAmber,
+    VioletSynth,
+    RoseQuartz,
+    TealWave,
+}
+
+impl ThemeStyle {
+    pub const ALL: &'static [Self] = &[
+        Self::AutoAlbum,
+        Self::PitchBlack,
+        Self::Monochrome,
+        Self::ObsidianCrimson,
+        Self::MidnightBlue,
+        Self::EmeraldNight,
+        Self::WarmAmber,
+        Self::VioletSynth,
+        Self::RoseQuartz,
+        Self::TealWave,
+    ];
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::AutoAlbum => "Auto (Album Art)",
+            Self::PitchBlack => "Pitch Black (AMOLED)",
+            Self::Monochrome => "Graphite Mono",
+            Self::ObsidianCrimson => "Obsidian Crimson",
+            Self::MidnightBlue => "Midnight Cobalt",
+            Self::EmeraldNight => "Emerald Night",
+            Self::WarmAmber => "Warm Amber",
+            Self::VioletSynth => "Violet Synth",
+            Self::RoseQuartz => "Rose Quartz",
+            Self::TealWave => "Teal Wave",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::AutoAlbum => "Auto",
+            Self::PitchBlack => "Pitch Black",
+            Self::Monochrome => "Mono",
+            Self::ObsidianCrimson => "Crimson",
+            Self::MidnightBlue => "Cobalt",
+            Self::EmeraldNight => "Emerald",
+            Self::WarmAmber => "Amber",
+            Self::VioletSynth => "Violet",
+            Self::RoseQuartz => "Rose",
+            Self::TealWave => "Teal",
+        }
+    }
+
+    /// Returns `(canvas_or_ring_color, primary_dot_color)` for crisp swatch previews.
+    pub const fn swatch_colors(self) -> (Color32, Color32) {
+        match self {
+            Self::AutoAlbum => (
+                Color32::from_rgb(0x46, 0x7A, 0xFF),
+                Color32::from_rgb(0xFF, 0x3B, 0x5C),
+            ),
+            Self::PitchBlack => (
+                Color32::from_rgb(0x00, 0x00, 0x00),
+                Color32::from_rgb(0xF2, 0xF4, 0xF8),
+            ),
+            Self::Monochrome => (
+                Color32::from_rgb(0x13, 0x15, 0x1B),
+                Color32::from_rgb(0xD4, 0xD8, 0xE4),
+            ),
+            Self::ObsidianCrimson => (BG_CANVAS, ACCENT),
+            Self::MidnightBlue => (
+                Color32::from_rgb(0x0A, 0x10, 0x22),
+                Color32::from_rgb(0x46, 0x7A, 0xFF),
+            ),
+            Self::EmeraldNight => (
+                Color32::from_rgb(0x08, 0x18, 0x14),
+                Color32::from_rgb(0x1E, 0xD7, 0x96),
+            ),
+            Self::WarmAmber => (
+                Color32::from_rgb(0x18, 0x11, 0x08),
+                Color32::from_rgb(0xF5, 0xA6, 0x2E),
+            ),
+            Self::VioletSynth => (
+                Color32::from_rgb(0x12, 0x0C, 0x1E),
+                Color32::from_rgb(0x9C, 0x5C, 0xFF),
+            ),
+            Self::RoseQuartz => (
+                Color32::from_rgb(0x1A, 0x0D, 0x16),
+                Color32::from_rgb(0xF4, 0x5B, 0x9C),
+            ),
+            Self::TealWave => (
+                Color32::from_rgb(0x08, 0x16, 0x1A),
+                Color32::from_rgb(0x18, 0xC4, 0xD8),
+            ),
+        }
+    }
+
+    /// Returns `Some(palette)` for locked presets, or `None` for `AutoAlbum`.
+    pub fn preset_palette(self) -> Option<AlbumPalette> {
+        match self {
+            Self::AutoAlbum => None,
+            Self::PitchBlack => Some(AlbumPalette::amoled_pitch_black()),
+            Self::Monochrome => Some(AlbumPalette::graphite_platinum()),
+            Self::ObsidianCrimson => Some(AlbumPalette::default_studio()),
+            Self::MidnightBlue => Some(AlbumPalette::from_primary_with_mood(
+                Color32::from_rgb(0x46, 0x7A, 0xFF),
+                Color32::from_rgb(0x7B, 0x61, 0xFF),
+                0.35,
+            )),
+            Self::EmeraldNight => Some(AlbumPalette::from_primary_with_mood(
+                Color32::from_rgb(0x1E, 0xD7, 0x96),
+                Color32::from_rgb(0x28, 0xB8, 0xD8),
+                0.35,
+            )),
+            Self::WarmAmber => Some(AlbumPalette::from_primary_with_mood(
+                Color32::from_rgb(0xF5, 0xA6, 0x2E),
+                Color32::from_rgb(0xFF, 0x6B, 0x4A),
+                0.30,
+            )),
+            Self::VioletSynth => Some(AlbumPalette::from_primary_with_mood(
+                Color32::from_rgb(0x9C, 0x5C, 0xFF),
+                Color32::from_rgb(0xE0, 0x52, 0xC8),
+                0.35,
+            )),
+            Self::RoseQuartz => Some(AlbumPalette::from_primary_with_mood(
+                Color32::from_rgb(0xF4, 0x5B, 0x9C),
+                Color32::from_rgb(0xFF, 0x8A, 0xB8),
+                0.25,
+            )),
+            Self::TealWave => Some(AlbumPalette::from_primary_with_mood(
+                Color32::from_rgb(0x18, 0xC4, 0xD8),
+                Color32::from_rgb(0x2A, 0xE6, 0xB2),
+                0.35,
+            )),
+        }
+    }
+}
+
+/// Persisted user UI preferences saved in `<config_dir>/settings.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettings {
+    #[serde(default)]
+    pub theme_style: ThemeStyle,
+}
+
+/// Returns `<config_dir>/settings.json`.
+pub fn settings_file_path() -> Option<PathBuf> {
+    ytm_api::auth::config_dir()
+        .ok()
+        .map(|dir| dir.join("settings.json"))
+}
+
+/// Loads `AppSettings` from disk, returning defaults if missing or invalid.
+pub fn load_settings() -> AppSettings {
+    let Some(path) = settings_file_path() else {
+        return AppSettings::default();
+    };
+    load_settings_from_path(&path)
+}
+
+/// Loads `AppSettings` from an explicit path, returning defaults on error.
+pub fn load_settings_from_path(path: &Path) -> AppSettings {
+    match std::fs::read_to_string(path) {
+        Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
+        Err(_) => AppSettings::default(),
+    }
+}
+
+/// Saves `AppSettings` atomically to `<config_dir>/settings.json`.
+pub fn save_settings(settings: &AppSettings) {
+    let Some(path) = settings_file_path() else {
+        return;
+    };
+    if let Err(err) = save_settings_to_path(&path, settings) {
+        tracing::warn!(error = %err, "failed to save settings.json");
+    }
+}
+
+/// Saves `AppSettings` atomically to an explicit path.
+pub fn save_settings_to_path(path: &Path, settings: &AppSettings) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json.as_bytes())?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// Manages smooth 400ms album-art color morphing with ZERO idle/minimized repaints once settled.
@@ -419,7 +688,7 @@ pub fn studio_visuals(p: &AlbumPalette) -> Visuals {
     v.override_text_color = Some(TEXT_PRIMARY);
     v.panel_fill = p.bg_canvas;
     v.window_fill = p.bg_surface;
-    v.extreme_bg_color = blend_rgb(Color32::from_rgb(0x0A, 0x0B, 0x0E), p.primary, 0.08);
+    v.extreme_bg_color = blend_rgb(Color32::from_rgb(0x04, 0x05, 0x07), p.bg_canvas, 0.55);
     v.faint_bg_color = p.bg_sidebar;
     v.code_bg_color = p.bg_sidebar;
     v.hyperlink_color = p.primary_hover;
@@ -616,11 +885,23 @@ pub fn paint_canvas_ambient_wash(painter: &Painter, canvas_rect: Rect, palette: 
     let wash_h = (canvas_rect.height() * 0.48).clamp(220.0, 380.0);
     let wash_rect = Rect::from_min_size(canvas_rect.min, Vec2::new(canvas_rect.width(), wash_h));
 
+    // Keep Pitch Black / Monochrome styles genuinely deep & restrained rather than hazy gray.
+    let (_, sat, _) = rgb_to_hsl(palette.primary.r(), palette.primary.g(), palette.primary.b());
+    let is_pitch_black =
+        palette.bg_canvas.r() <= 6 && palette.bg_canvas.g() <= 6 && palette.bg_canvas.b() <= 10;
+    let (top_a, left_a, right_a) = if is_pitch_black {
+        (8u8, 14u8, 9u8)
+    } else if sat < 0.14 {
+        (16u8, 22u8, 14u8)
+    } else {
+        (30u8, 44u8, 26u8)
+    };
+
     // Gentle top-down tint veil
     paint_vertical_gradient(
         painter,
         wash_rect,
-        palette.primary_alpha(30),
+        palette.primary_alpha(top_a),
         Color32::TRANSPARENT,
     );
 
@@ -634,7 +915,7 @@ pub fn paint_canvas_ambient_wash(painter: &Painter, canvas_rect: Rect, palette: 
         ),
         canvas_rect.width() * 0.46,
         wash_h * 0.92,
-        palette.primary_alpha(44),
+        palette.primary_alpha(left_a),
         Color32::TRANSPARENT,
     );
 
@@ -648,7 +929,7 @@ pub fn paint_canvas_ambient_wash(painter: &Painter, canvas_rect: Rect, palette: 
         ),
         canvas_rect.width() * 0.36,
         wash_h * 0.78,
-        palette.secondary_alpha(26),
+        palette.secondary_alpha(right_a),
         Color32::TRANSPARENT,
     );
 }
@@ -968,8 +1249,41 @@ pub fn section_header(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
     });
 }
 
+/// Embedded 64×64 Resona PNG brand icon for window chrome and sidebar header.
+pub const RESONA_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/resona-64.png");
+
+/// Loads the embedded Resona 64×64 PNG icon for native window chrome (with procedural fallback).
+pub fn load_app_icon() -> IconData {
+    if let Ok(img) = image::load_from_memory(RESONA_ICON_PNG) {
+        let rgba = img.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        if width > 0 && height > 0 {
+            return IconData {
+                rgba: rgba.into_raw(),
+                width,
+                height,
+            };
+        }
+    }
+    generate_app_icon()
+}
+
+/// Decodes the embedded Resona 64×64 PNG icon into an `egui::ColorImage` for UI rendering.
+pub fn load_brand_icon_color_image() -> Option<egui::ColorImage> {
+    let img = image::load_from_memory(RESONA_ICON_PNG).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        rgba.as_raw(),
+    ))
+}
+
 /// Programmatically generates a crisp 32x32 crimson-coral rounded-square app icon
-/// with a centered white play triangle for native window chrome.
+/// with a centered white play triangle as a fallback for native window chrome.
 pub fn generate_app_icon() -> IconData {
     let size = 32usize;
     let mut rgba = vec![0u8; size * size * 4];
@@ -1050,6 +1364,14 @@ mod tests {
         assert_eq!(icon.width, 32);
         assert_eq!(icon.height, 32);
         assert_eq!(icon.rgba.len(), 32 * 32 * 4);
+
+        let embedded = load_app_icon();
+        assert_eq!(embedded.width, 64);
+        assert_eq!(embedded.height, 64);
+        assert_eq!(embedded.rgba.len(), 64 * 64 * 4);
+
+        let color_img = load_brand_icon_color_image().expect("decode embedded resona-64.png");
+        assert_eq!(color_img.size, [64, 64]);
     }
 
     #[test]
@@ -1123,5 +1445,34 @@ mod tests {
         let mut dt2 = DynamicTheme::default();
         dt2.set_target(Some("demo://emerald"), pal, false);
         assert!(dt2.is_transitioning());
+    }
+
+    #[test]
+    fn theme_style_presets_and_settings_roundtrip() {
+        assert!(ThemeStyle::AutoAlbum.preset_palette().is_none());
+        let amoled = ThemeStyle::PitchBlack
+            .preset_palette()
+            .expect("pitch black preset");
+        assert_eq!(amoled.bg_canvas, Color32::from_rgb(0x00, 0x00, 0x00));
+        assert_eq!(amoled.bg_sidebar, Color32::from_rgb(0x08, 0x08, 0x0A));
+
+        let mono = ThemeStyle::Monochrome
+            .preset_palette()
+            .expect("monochrome preset");
+        assert_eq!(mono.primary, Color32::from_rgb(0xD4, 0xD8, 0xE4));
+
+        for &style in ThemeStyle::ALL {
+            assert!(!style.display_name().is_empty());
+            assert!(!style.short_label().is_empty());
+        }
+
+        let tmp = std::env::temp_dir().join("resona_settings_test.json");
+        let saved = AppSettings {
+            theme_style: ThemeStyle::PitchBlack,
+        };
+        save_settings_to_path(&tmp, &saved).expect("save settings");
+        let loaded = load_settings_from_path(&tmp);
+        assert_eq!(loaded, saved);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

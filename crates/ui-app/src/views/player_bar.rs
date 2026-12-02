@@ -75,7 +75,8 @@ fn render_scrub_bar(
 
     let dur_ms = app.snapshot.duration_ms;
     let pos_ms = app.effective_position_ms();
-    let hovered = response.hovered() || response.dragged();
+    let forced_hover = app.demo_scrub_hover && !app.auth_modal.open;
+    let hovered = response.hovered() || response.dragged() || forced_hover;
 
     if dur_ms > 0 {
         if let Some(pointer_pos) = response.interact_pointer_pos() {
@@ -97,9 +98,12 @@ fn render_scrub_bar(
 
     if ui.is_rect_visible(hit_rect) {
         // Smooth 3px -> 6px height expansion on hover / drag
-        let hover_t = ui
-            .ctx()
-            .animate_bool_with_time(response.id.with("scrub_h"), hovered, 0.14);
+        let hover_t = if forced_hover {
+            1.0
+        } else {
+            ui.ctx()
+                .animate_bool_with_time(response.id.with("scrub_h"), hovered, 0.14)
+        };
         let bar_h = 3.0 + hover_t * 3.0;
         let bar_rect = Rect::from_min_size(hit_rect.min, vec2(hit_rect.width(), bar_h));
         let painter = ui.painter();
@@ -134,37 +138,44 @@ fn render_scrub_bar(
             );
         }
 
-        // Glowing accent circular thumb smoothly revealed on hover / drag
-        if hover_t > 0.02 && dur_ms > 0 {
-            let knob_x = bar_rect.min.x + fill_w;
-            let knob_center = pos2(knob_x, bar_rect.center().y);
-            let knob_r = 6.5 * hover_t;
-            let halo_a = (hover_t * 95.0).round() as u8;
-            painter.circle_filled(knob_center, knob_r + 4.5, palette.primary_alpha(halo_a));
-            painter.circle_filled(knob_center, knob_r, Color32::WHITE);
-            painter.circle_stroke(
-                knob_center,
-                knob_r,
-                Stroke::new(2.0_f32, palette.primary),
-            );
-        }
+        // Paint the circular thumb AND floating timestamp preview on a dedicated Foreground
+        // layer painter so they are NEVER clipped by the bottom panel's top edge.
+        if (hover_t > 0.02 || hovered) && dur_ms > 0 {
+            let overlay = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("player_bar_scrub_overlay"),
+            ));
+            let r = (6.5 * hover_t).max(0.5);
+            let thumb_x =
+                (bar_rect.min.x + fill_w).clamp(bar_rect.left() + r, bar_rect.right() - r);
+            let thumb_center = pos2(thumb_x, bar_rect.center().y);
 
-        // Crisp dark pill timestamp preview tooltip directly above hovered pointer position
-        if hovered && dur_ms > 0 {
-            if let Some(hover_pos) = ui.input(|i| i.pointer.hover_pos()) {
-                let hover_frac = ((hover_pos.x - bar_rect.min.x) / bar_rect.width().max(1.0))
-                    .clamp(0.0, 1.0);
-                let hover_ms = (hover_frac as f64 * dur_ms as f64).round() as u64;
-                let tip_text = format_ms(hover_ms);
-                let tip_x = hover_pos
-                    .x
-                    .clamp(bar_rect.min.x + 30.0, bar_rect.max.x - 30.0);
+            if hover_t > 0.02 {
+                let halo_a = (hover_t * 95.0).round() as u8;
+                // Outer glow + crisp accent ring + inner white dot
+                overlay.circle_filled(thumb_center, r + 4.5, palette.primary_alpha(halo_a));
+                overlay.circle_filled(thumb_center, r, palette.primary);
+                overlay.circle_filled(thumb_center, (r * 0.62).max(1.5), Color32::WHITE);
+            }
+
+            // Floating timestamp preview pill cleanly above the full circle
+            if hovered {
+                let pointer_x = ui
+                    .input(|i| i.pointer.hover_pos())
+                    .filter(|p| hit_rect.expand(4.0).contains(*p))
+                    .map(|p| p.x);
+                let (preview_x, preview_ms) = if let Some(px) = pointer_x {
+                    let hover_frac =
+                        ((px - bar_rect.min.x) / bar_rect.width().max(1.0)).clamp(0.0, 1.0);
+                    let hover_ms = (hover_frac as f64 * dur_ms as f64).round() as u64;
+                    (px, hover_ms)
+                } else {
+                    (thumb_center.x, pos_ms)
+                };
+                let tip_text = format_ms(preview_ms);
+                let tip_x = preview_x.clamp(bar_rect.left() + 30.0, bar_rect.right() - 30.0);
                 let tip_rect =
-                    Rect::from_center_size(pos2(tip_x, bar_rect.min.y - 18.0), vec2(52.0, 22.0));
-                let overlay = ui.ctx().layer_painter(egui::LayerId::new(
-                    egui::Order::Tooltip,
-                    egui::Id::new("scrub_hover_tip"),
-                ));
+                    Rect::from_center_size(pos2(tip_x, thumb_center.y - 24.0), vec2(52.0, 22.0));
                 overlay.rect_filled(tip_rect, CornerRadius::same(7), palette.bg_hover);
                 overlay.rect_stroke(
                     tip_rect,

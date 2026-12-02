@@ -1,0 +1,46 @@
+%global debug_package %{nil}
+
+Name:           resona
+Version:        0.2.0
+Release:        1%{?dist}
+Summary:        Native YouTube Music Studio
+License:        MIT
+URL:            https://github.com/Grinnazar/yt-music-fast
+ExclusiveArch:  x86_64
+
+Source0:        resona-linux-x86_64
+Source1:        resona.desktop
+Source2:        resona.svg
+Source3:        resona-256.png
+Source4:        resona-64.png
+
+Requires:       hicolor-icon-theme
+
+%description
+Resona is an ultra-low-overhead, pure-Rust native YouTube Music desktop client
+with dynamic album theming, karaoke-synced lyrics, and native MPRIS media
+controls — zero Electron, Chromium, or WebView overhead.
+
+%prep
+# Prebuilt release binary and assets are supplied directly via _sourcedir.
+
+%build
+# No-op: binary is built ahead of time with Cargo release profile.
+
+%install
+install -Dm0755 %{SOURCE0} %{buildroot}%{_bindir}/resona
+install -Dm0644 %{SOURCE1} %{buildroot}%{_datadir}/applications/resona.desktop
+install -Dm0644 %{SOURCE2} %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/resona.svg
+install -Dm0644 %{SOURCE3} %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/resona.png
+install -Dm0644 %{SOURCE4} %{buildroot}%{_datadir}/icons/hicolor/64x64/apps/resona.png
+
+%files
+%{_bindir}/resona
+%{_datadir}/applications/resona.desktop
+%{_datadir}/icons/hicolor/scalable/apps/resona.svg
+%{_datadir}/icons/hicolor/256x256/apps/resona.png
+%{_datadir}/icons/hicolor/64x64/apps/resona.png
+
+%changelog
+* Wed Dec 02 2026 Grinnazar <grinnazar@users.noreply.github.com> - 0.2.0-1
+- Rebrand to Resona v0.2.0 with native desktop integration, dynamic album theming, and in-app updater

@@ -7,7 +7,9 @@ mod app;
 mod art_cache;
 mod demo;
 mod icons;
+mod install;
 mod theme;
+mod updater;
 mod views;
 
 use std::path::PathBuf;
@@ -24,6 +26,8 @@ use crate::demo::{DemoCover, DemoView};
 
 enum ParseOutcome {
     Run(CliOptions),
+    Install,
+    Uninstall,
     Help,
 }
 
@@ -37,6 +41,12 @@ where
     while let Some(arg) = iter.next() {
         if arg == "--help" || arg == "-h" {
             return Ok(ParseOutcome::Help);
+        } else if arg == "--install" {
+            return Ok(ParseOutcome::Install);
+        } else if arg == "--uninstall" {
+            return Ok(ParseOutcome::Uninstall);
+        } else if arg == "--demo-scrub-hover" {
+            opts.demo_scrub_hover = true;
         } else if arg == "--screenshot" {
             let path = iter
                 .next()
@@ -53,14 +63,14 @@ where
                 .ok_or_else(|| "missing view name after --demo-view".to_owned())?;
             let view = DemoView::parse(&val).ok_or_else(|| {
                 format!(
-                    "unknown --demo-view '{val}'; expected home, liked, playlists, search, karaoke, artist, or auth"
+                    "unknown --demo-view '{val}'; expected home, liked, playlists, search, karaoke, artist, auth, or style"
                 )
             })?;
             opts.demo_view = Some(view);
         } else if let Some(val) = arg.strip_prefix("--demo-view=") {
             let view = DemoView::parse(val).ok_or_else(|| {
                 format!(
-                    "unknown --demo-view '{val}'; expected home, liked, playlists, search, karaoke, artist, or auth"
+                    "unknown --demo-view '{val}'; expected home, liked, playlists, search, karaoke, artist, auth, or style"
                 )
             })?;
             opts.demo_view = Some(view);
@@ -70,14 +80,14 @@ where
                 .ok_or_else(|| "missing cover palette name after --demo-cover".to_owned())?;
             let cover = DemoCover::parse(&val).ok_or_else(|| {
                 format!(
-                    "unknown --demo-cover '{val}'; expected indigo, emerald, amber, crimson, magenta, cyan, or violet"
+                    "unknown --demo-cover '{val}'; expected indigo, emerald, amber, crimson, magenta, cyan, teal, violet, black, or silver"
                 )
             })?;
             opts.demo_cover = Some(cover);
         } else if let Some(val) = arg.strip_prefix("--demo-cover=") {
             let cover = DemoCover::parse(val).ok_or_else(|| {
                 format!(
-                    "unknown --demo-cover '{val}'; expected indigo, emerald, amber, crimson, magenta, cyan, or violet"
+                    "unknown --demo-cover '{val}'; expected indigo, emerald, amber, crimson, magenta, cyan, teal, violet, black, or silver"
                 )
             })?;
             opts.demo_cover = Some(cover);
@@ -91,22 +101,46 @@ where
 
 fn print_usage() {
     println!(
-        "YT Music Fast — Ultra-low-overhead native desktop YouTube Music client\n\n\
+        "Resona v{} — Native YouTube Music Studio\n\n\
          USAGE:\n\
-         \tyt-music-fast [OPTIONS]\n\n\
+         \tresona [OPTIONS]\n\n\
          OPTIONS:\n\
+         \t--install                                                  Install desktop entry, icons & shortcuts\n\
+         \t--uninstall                                                Remove desktop entry, icons & shortcuts\n\
          \t--screenshot <path>                                        Render, save PNG screenshot, and exit\n\
-         \t--demo-view <home|liked|playlists|search|karaoke|artist|auth>\n\
+         \t--demo-view <home|liked|playlists|search|karaoke|artist|auth|style>\n\
          \t                                                           Seed deterministic demo data for UI preview\n\
-         \t--demo-cover <indigo|emerald|amber|crimson|magenta|cyan|violet>\n\
+         \t--demo-cover <indigo|emerald|amber|crimson|magenta|cyan|teal|violet|black|silver>\n\
          \t                                                           Override active demo album cover color\n\
-         \t-h, --help                                                 Print this help message"
+         \t--demo-scrub-hover                                         Force scrub-bar hover preview for screenshots\n\
+         \t-h, --help                                                 Print this help message",
+        updater::CURRENT_VERSION
     );
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = match parse_cli_args(std::env::args()) {
         Ok(ParseOutcome::Run(opts)) => opts,
+        Ok(ParseOutcome::Install) => match install::install_app() {
+            Ok(msg) => {
+                println!("{msg}");
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("install error: {err}");
+                std::process::exit(1);
+            }
+        },
+        Ok(ParseOutcome::Uninstall) => match install::uninstall_app() {
+            Ok(msg) => {
+                println!("{msg}");
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("uninstall error: {err}");
+                std::process::exit(1);
+            }
+        },
         Ok(ParseOutcome::Help) => {
             print_usage();
             return Ok(());
@@ -117,6 +151,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    updater::cleanup_old_binary_on_startup();
+
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,winit=warn,eframe=warn,egui_glow=warn"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
@@ -124,7 +160,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Compact 2-worker Tokio runtime for minimal idle footprint during gaming.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .thread_name("ytm-async")
+        .thread_name("resona-async")
         .enable_all()
         .build()?;
     let rt_handle = rt.handle().clone();
@@ -132,10 +168,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let is_ephemeral = cli.screenshot.is_some() || cli.demo_view.is_some();
 
     let viewport = egui::ViewportBuilder::default()
-        .with_title("YT Music Fast")
+        .with_title("Resona — Native YouTube Music")
+        .with_app_id("resona")
         .with_inner_size([1280.0, 760.0])
         .with_min_inner_size([960.0, 620.0])
-        .with_icon(theme::generate_app_icon());
+        .with_icon(theme::load_app_icon());
 
     let native_options = eframe::NativeOptions {
         viewport,
@@ -144,7 +181,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     eframe::run_native(
-        "YT Music Fast",
+        "Resona",
         native_options,
         Box::new(move |cc| {
             theme::configure_context(&cc.egui_ctx);
@@ -178,13 +215,14 @@ mod tests {
     #[test]
     fn parses_cli_screenshot_demo_view_and_cover() {
         let out = parse_cli_args([
-            "yt-music-fast".into(),
+            "resona".into(),
             "--screenshot".into(),
             "/tmp/out.png".into(),
             "--demo-view".into(),
             "artist".into(),
             "--demo-cover".into(),
-            "emerald".into(),
+            "black".into(),
+            "--demo-scrub-hover".into(),
         ])
         .expect("parse args");
 
@@ -192,35 +230,45 @@ mod tests {
             ParseOutcome::Run(opts) => {
                 assert_eq!(opts.screenshot, Some(PathBuf::from("/tmp/out.png")));
                 assert_eq!(opts.demo_view, Some(DemoView::Artist));
-                assert_eq!(opts.demo_cover, Some(DemoCover::Emerald));
+                assert_eq!(opts.demo_cover, Some(DemoCover::Black));
+                assert!(opts.demo_scrub_hover);
             }
-            ParseOutcome::Help => panic!("unexpected help"),
+            _ => panic!("unexpected outcome"),
         }
     }
 
     #[test]
-    fn parses_equals_syntax_and_rejects_invalid_demo_view() {
+    fn parses_equals_syntax_install_flags_and_rejects_invalid_demo_view() {
         let out = parse_cli_args([
-            "yt-music-fast".into(),
-            "--demo-view=search".into(),
-            "--demo-cover=amber".into(),
+            "resona".into(),
+            "--demo-view=style".into(),
+            "--demo-cover=silver".into(),
             "--screenshot=/tmp/a.png".into(),
         ])
         .expect("parse = syntax");
         match out {
             ParseOutcome::Run(opts) => {
-                assert_eq!(opts.demo_view, Some(DemoView::Search));
-                assert_eq!(opts.demo_cover, Some(DemoCover::Amber));
+                assert_eq!(opts.demo_view, Some(DemoView::Style));
+                assert_eq!(opts.demo_cover, Some(DemoCover::Silver));
                 assert_eq!(opts.screenshot, Some(PathBuf::from("/tmp/a.png")));
+                assert!(!opts.demo_scrub_hover);
             }
-            ParseOutcome::Help => panic!("unexpected help"),
+            _ => panic!("unexpected outcome"),
         }
 
+        assert!(matches!(
+            parse_cli_args(["resona".into(), "--install".into()]).expect("parse install"),
+            ParseOutcome::Install
+        ));
+        assert!(matches!(
+            parse_cli_args(["resona".into(), "--uninstall".into()]).expect("parse uninstall"),
+            ParseOutcome::Uninstall
+        ));
         assert!(
-            parse_cli_args(["yt-music-fast".into(), "--demo-view".into(), "bogus".into()]).is_err()
+            parse_cli_args(["resona".into(), "--demo-view".into(), "bogus".into()]).is_err()
         );
         assert!(
-            parse_cli_args(["yt-music-fast".into(), "--demo-cover".into(), "neon".into()]).is_err()
+            parse_cli_args(["resona".into(), "--demo-cover".into(), "neon".into()]).is_err()
         );
     }
 }

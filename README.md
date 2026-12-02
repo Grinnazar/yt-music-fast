@@ -1,24 +1,73 @@
-# YT Music Fast
+<p align="center">
+  <img src="assets/icons/resona.svg" alt="Resona" width="96" height="96" />
+</p>
 
-An ultra-lightweight, native desktop YouTube Music client written in **pure Rust** (`eframe`/`egui` + `symphonia` + `reqwest`/`rustls`). Built for instant startup, low RAM footprint, and **~0% idle/minimized overhead while gaming (e.g., CS2)** — with zero Chromium, Electron, WebView2, or C media library bloat.
+# Resona
+
+**Resona** is a pure-Rust native YouTube Music desktop studio (`eframe`/`egui` + `symphonia` + `reqwest`/`rustls`) built for **Windows 10/11** and **Linux / Fedora**. Designed for instant startup, low RAM footprint, and **0.00% idle/minimized CPU overhead while gaming (e.g., CS2)** — with zero Electron, Chromium, WebView2, or C media library bloat.
+
+---
+
+## Install as an App
+
+### Windows 10/11 (One-Line App Install — Recommended)
+
+Open PowerShell and run:
+
+```powershell
+irm https://github.com/Grinnazar/yt-music-fast/releases/latest/download/install-windows.ps1 | iex
+```
+
+What it does:
+- Downloads `resona-windows-x86_64.exe` and strictly verifies its SHA-256 hash against `SHA256SUMS.txt`.
+- Installs Resona into `%LOCALAPPDATA%\Resona\resona.exe` (100% standalone, zero external DLLs).
+- Creates **Start Menu** and **Desktop** shortcuts with the embedded Resona icon.
+- Registers Resona in **Windows Installed Apps** (*Add or Remove Programs*) with clean uninstall support, and launches Resona immediately.
+
+### Linux / Fedora (One-Line App Install — Recommended for 1-Click In-App Updates)
+
+```bash
+curl -fsSL https://github.com/Grinnazar/yt-music-fast/releases/latest/download/install-linux.sh | bash
+```
+
+What it does:
+- Downloads `resona-linux-x86_64`, strictly verifies its SHA-256 hash against `SHA256SUMS.txt`, and installs to `~/.local/bin/resona` (no `sudo` required).
+- Registers the Resona SVG/PNG icons and `~/.local/share/applications/resona.desktop` so Resona appears in your desktop Applications menu with its native icon and Wayland `StartupWMClass=resona`.
+- Because it lives in your user directory, Resona can perform **instant 1-click self-updates** directly inside the app.
+
+### Fedora Native `.rpm` Package
+
+Download `resona-0.2.0-1.x86_64.rpm` from [GitHub Releases](https://github.com/Grinnazar/yt-music-fast/releases/latest) and install with DNF:
+
+```bash
+sudo dnf install ./resona-0.2.0-1.x86_64.rpm
+```
+
+Installs `/usr/bin/resona`, `/usr/share/applications/resona.desktop`, and `hicolor` SVG/PNG icons system-wide.
+
+### Updating & Uninstalling
+
+- **1-Click In-App Updates:** Resona quietly checks GitHub Releases on startup and whenever you click the **Update** button in the bottom-left sidebar. When a new version is available, click the highlighted **`Update vX.Y.Z`** pill to stream-download with live progress, verify the SHA-256 checksum, atomically replace the binary, and relaunch automatically. (If installed system-wide via `.rpm`, Resona detects the read-only system directory and points you to the release page / package manager.)
+- **Portable Binary -> App Registration:** If you launch a standalone downloaded binary directly, Resona displays a subtle **Install App** button in the sidebar (or run `resona --install`) to register it into your OS app launcher.
+- **Uninstalling:** Run `resona --uninstall` on Linux or Windows (or remove **Resona** from Windows **Settings → Apps → Installed apps**).
+
+---
 
 ## Highlights & Architecture
 
-- **Zero Browser Engine Overhead**: Native GPU-accelerated `eframe`/`egui` UI instead of Electron/Chromium (measured **~120 MiB PSS / 97 MiB private dirty** live on Fedora 45 vs. 300–600 MiB for Electron clients, and **0.00% settled idle CPU**).
-- **Dynamic Album-Art Color Theme**:
-  - Off-thread HSL dominant-color extraction on every decoded thumbnail and Artist hero banner drives canvas/surface tints, ambient glows, buttons, and scrub/karaoke accents with WCAG-checked foreground contrast.
-  - Smooth 400 ms ease-out transitions that halt repaints completely once settled or minimized, preserving **0.00% minimized/idle CS2 overhead**.
-- **Interactive UI Polish**:
-  - Per-card album-color hover glows, animated 3-bar equalizer indicator while playing (static when paused), expanding scrub bar with live timestamp preview, right-click track context menus (`Play now`, `Play next`, `Add to queue`, `Go to artist`), and browser-style Back/Forward navigation history (`<` / `>`, `Alt+Left` / `Alt+Right`, mouse side buttons).
+- **Zero Browser Engine Overhead**: Native GPU-accelerated `eframe`/`egui` UI instead of Electron/Chromium (~120 MiB PSS live on Fedora 45 vs. 300–600 MiB for Electron clients, and **0.00% settled idle/minimized CPU**).
+- **Dynamic Album-Art Colors + 10 Theme Styles**:
+  - 36-bin HSL album-art extraction adapts canvas, surfaces, ambient glows, buttons, and scrub/karaoke accents to the playing cover — including true **Pitch Black** monochrome palettes for black/dark covers and **Graphite Platinum** for light/silver covers, all WCAG-contrast checked.
+  - Built-in **Style** picker in the sidebar with **10 persisted Theme Styles**: `Auto (Album Art)`, `Pitch Black (AMOLED)`, `Graphite Mono`, `Obsidian Crimson`, `Midnight Blue`, `Emerald Night`, `Warm Amber`, `Violet Synth`, `Rose Quartz`, and `Teal Wave` (saved to `settings.json`).
+  - Smooth 400 ms ease-out transitions that halt repaints completely once settled or minimized.
 - **Clickable Artist Pages**:
-  - Clickable artist links everywhere (Player Bar, Karaoke stage, Discover, Search, Liked Songs, Playlists/Albums, and Up Next Queue) open full YouTube Music Artist pages featuring hero banner art, subscriber counts, expandable bio, **Top Songs** (+ *See all songs*), **Albums**, **Singles & EPs**, and **Fans Might Also Like** related artists.
-- **Gaming-Friendly Repaint & Audio Policy**:
-  - Minimizing the window halts scheduled UI repaints and suppresses background UI wakeups completely.
-  - Pausing or stopping playback flushes/pauses the OS audio stream and parks playback threads at **~0% CPU**.
+  - Click any artist link (Player Bar, Karaoke stage, Discover, Search, Liked Songs, Playlists/Albums, Queue) to open full YouTube Music Artist pages with hero banners, subscriber counts, expandable bio, **Top Songs** (*See all songs*), **Albums**, **Singles & EPs**, and **Fans Might Also Like**.
+- **Interactive UI Polish**:
+  - Unclipped foreground scrub-bar thumb with floating timestamp preview pill, per-card album-color hover glows, animated 3-bar playing equalizer, right-click track context menus (`Play now`, `Play next`, `Add to queue`, `Go to artist`), and Back/Forward history (`Alt+Left` / `Alt+Right`, mouse side buttons).
 - **Bounded 8 MiB Sliding-Window Audio Engine**:
   - Direct MP4/AAC stream resolution via YouTube InnerTube (`VISIONOS` primary with mid-file Range verification and `IOS`/`ANDROID_VR` fallback) and pure-Rust `symphonia` decoding.
   - Streams audio in 256 KiB HTTP `Range` chunks inside a strictly bounded **32-slot (8 MiB max) LRU cache** with a pinned 64 KiB header prefix for instant seeking and automatic HTTP 403/410 URL refresh.
-  - Native audio output: runtime `dlopen` of `libpulse-simple.so.0` (PipeWire / PulseAudio, ALSA fallback) on Linux; native `cpal` WASAPI with automatic sample-rate resampling on Windows.
+  - Native audio output: runtime `dlopen` of `libpulse-simple.so.0` (PipeWire / PulseAudio, ALSA fallback) on Linux; native `cpal` WASAPI with automatic resampling on Windows.
 - **Live Karaoke Synchronized Lyrics**:
   - Dual-source zero-API-key pipeline: YouTube Music timed lyrics (`ANDROID_MUSIC`) with automatic fallback to [LRCLIB](https://lrclib.net) synced LRC lyrics and plain-text fallback.
   - Full-stage Karaoke view and side panel with smooth intra-line progress fill, auto-centering scroll, click-to-seek, and `±0.25s` timing offset controls.
@@ -27,25 +76,24 @@ An ultra-lightweight, native desktop YouTube Music client written in **pure Rust
   - `crates/ytm-core`: Shared domain models, errors, and `StreamResolver` trait.
   - `crates/ytm-api`: InnerTube API client, one-click isolated-browser Google sign-in + manual Cookie/cURL fallback + `SAPISIDHASH`, stream resolver, and dual-source lyrics.
   - `crates/audio-engine`: Bounded 8 MiB HTTP source, `symphonia` decoder, lock-free `rtrb` audio ring buffer, Linux/Windows audio output, and OS media controls.
-  - `crates/ui-app`: Native desktop GUI, bounded 64-slot thumbnail texture cache, and CLI hooks.
+  - `crates/ui-app`: Native desktop GUI, dynamic theming, bounded 64-slot thumbnail texture cache, pure-Rust SHA-256 GitHub updater, and native OS app registration.
 
 ---
 
-## Ready-to-Run Binaries
+## One-Click Google Sign-In & Privacy
 
-Pre-built release binaries from this workspace:
+Guest mode works immediately out of the box for **Discover / Explore**, **Search**, **Artist Pages**, **Radio Queue**, **Playback**, and **Live Karaoke Lyrics**.
 
-| Platform | Path | Size | Notes |
-| --- | --- | --- | --- |
-| **Linux (Fedora x86_64)** | `target/release/yt-music-fast` | ~17.1 MiB | Wayland/X11 + PipeWire/PulseAudio (`dlopen`) |
-| **Windows 10/11 (x86_64)** | `target/x86_64-pc-windows-gnullvm/release/yt-music-fast.exe` | ~11.6 MiB | **100% standalone** — zero external MinGW/runtime DLLs; copy anywhere and run |
+To access **Liked Songs**, **Library Playlists**, and **Like / Dislike** ratings, click **Sign in with Google** in the sidebar:
 
-```bash
-# Run on Linux
-./target/release/yt-music-fast
-```
+1. **One-Click Browser Sign-In (Recommended):** Click **Continue in Chrome / Edge / Firefox** — Resona opens a clean, isolated temporary login window (supporting native & Flatpak Chrome/Edge/Brave/Chromium and Firefox on Linux and Windows). Sign in to your Google account as normal, and the window automatically closes, wipes its temporary profile, and connects your library.
+2. **Manual Paste Fallback (Advanced):** Expand **Advanced: Paste Cookie / cURL manually** in the sign-in modal if you prefer pasting a DevTools `Copy as cURL`, `Copy as fetch`, or `Cookie` header.
 
-On Windows 10/11, copy `yt-music-fast.exe` to any folder and double-click it (uses built-in Windows/UCRT DLLs only, with native WASAPI audio and Windows SMTC).
+**Zero spyware / zero browser snooping guarantee:**
+- Resona **never** accesses your personal browser profiles, saved passwords, browsing history, DPAPI blobs, or OS keyrings — one-click sign-in strictly uses a brand-new temporary directory created for that login and deleted immediately afterward.
+- Your session is verified against `music.youtube.com/youtubei/v1/account/account_menu` and stored locally at your OS config directory (`session.json`, restricted to `0o700` dir / `0o600` file permissions on Unix; automatically migrates existing legacy `yt-music-fast` sessions).
+- Network traffic is strictly limited to `music.youtube.com`, `www.youtube.com`, `googlevideo.com`, `lrclib.net`, YouTube thumbnail hosts, and `api.github.com` / `github.com` for release checks and updates (plus loopback `127.0.0.1` CDP only while a Chromium login popup is open).
+- Click **Sign Out** in the sidebar at any time to immediately clear memory and delete `session.json` from disk.
 
 ---
 
@@ -57,6 +105,7 @@ On Windows 10/11, copy `yt-music-fast.exe` to any folder and double-click it (us
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release
+# Output: target/release/resona
 ```
 
 ### Windows 10/11 (native MSVC)
@@ -66,7 +115,7 @@ With standard Rust (`x86_64-pc-windows-msvc` toolchain):
 ```powershell
 cargo test --workspace
 cargo build --release
-# Output: target\release\yt-music-fast.exe
+# Output: target\release\resona.exe
 ```
 
 ### Cross-Compiling Windows Binary from Fedora Linux (`x86_64-pc-windows-gnullvm`)
@@ -76,7 +125,7 @@ Requires the `x86_64-pc-windows-gnullvm` Rust target and `llvm-mingw` in `PATH`:
 ```bash
 rustup target add x86_64-pc-windows-gnullvm
 cargo build --release --target x86_64-pc-windows-gnullvm
-# Output: target/x86_64-pc-windows-gnullvm/release/yt-music-fast.exe
+# Output: target/x86_64-pc-windows-gnullvm/release/resona.exe (with embedded resona.ico & VERSIONINFO)
 ```
 
 ### Live API Smoke Test (Optional)
@@ -84,23 +133,6 @@ cargo build --release --target x86_64-pc-windows-gnullvm
 ```bash
 cargo test -p ytm-api -- --ignored --nocapture
 ```
-
----
-
-## One-Click Google Sign-In & Privacy
-
-Guest mode works immediately out of the box for **Discover / Explore**, **Search**, **Artist Pages**, **Radio Queue**, **Playback**, and **Live Karaoke Lyrics**.
-
-To access **Liked Songs**, **Library Playlists**, and **Like / Dislike** ratings, click **Sign in with Google** in the sidebar:
-
-1. **One-Click Browser Sign-In (Recommended):** Click **Continue in Chrome / Edge / Firefox** — the app opens a clean, isolated temporary login window (supporting native & Flatpak Chrome/Edge/Brave/Chromium and Firefox on Linux and Windows). Sign in to your Google account as normal, and the window automatically closes, wipes its temporary profile, and connects your library.
-2. **Manual Paste Fallback (Advanced):** Expand **Advanced: Paste Cookie / cURL manually** in the sign-in modal if you prefer pasting a DevTools `Copy as cURL`, `Copy as fetch`, or `Cookie` header.
-
-**Zero spyware / zero browser snooping guarantee:**
-- The app **never** accesses your personal browser profiles, saved passwords, browsing history, DPAPI blobs, or OS keyrings — one-click sign-in strictly uses a brand-new temporary directory created for that login and deleted immediately afterward.
-- Your session is verified against `music.youtube.com/youtubei/v1/account/account_menu` and stored locally at your OS config directory (`session.json`, restricted to `0o700` dir / `0o600` file permissions on Unix; `%APPDATA%\ytmusicfast\yt-music-fast\config\session.json` on Windows).
-- Network traffic is strictly limited to `music.youtube.com`, `www.youtube.com`, `googlevideo.com`, `lrclib.net`, and YouTube thumbnail hosts (plus loopback `127.0.0.1` CDP only while a Chromium login popup is open).
-- Click **Sign Out** in the sidebar at any time to immediately clear memory and delete `session.json` from disk.
 
 ---
 
@@ -121,11 +153,15 @@ Active whenever no text field is focused:
 ## CLI Options
 
 ```text
-yt-music-fast [OPTIONS]
+resona [OPTIONS]
 
 OPTIONS:
-    --screenshot <path>                                           Render, save PNG screenshot, and exit
-    --demo-view <home|liked|playlists|karaoke|artist|search|auth> Seed deterministic demo data for UI preview
-    --demo-cover <indigo|emerald|amber|crimson|magenta|cyan|violet> Select demo cover art palette
-    -h, --help                                                    Print help message
+    --install                                                              Register Resona as a native desktop app
+    --uninstall                                                            Remove desktop registration, shortcuts, and installed binary
+    --screenshot <path>                                                    Render, save PNG screenshot, and exit
+    --demo-view <home|liked|playlists|karaoke|artist|search|auth|style>    Seed deterministic demo data for UI preview
+    --demo-cover <indigo|emerald|amber|crimson|magenta|cyan|violet|black|silver|teal>
+                                                                           Select demo cover art palette
+    --demo-scrub-hover                                                     Show hovered scrub knob & timestamp pill in demo mode
+    -h, --help                                                             Print help message
 ```

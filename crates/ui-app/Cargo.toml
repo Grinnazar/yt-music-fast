@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "yt-music-fast"
+name = "resona"
 path = "src/main.rs"
 
 [dependencies]

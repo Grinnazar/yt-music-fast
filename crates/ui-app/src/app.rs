@@ -18,7 +18,9 @@ use ytm_core::{
 use crate::art_cache::ArtCache;
 use crate::demo::{DemoCover, DemoView, build_demo_seed};
 use crate::icons::{self, Icon};
-use crate::theme::{self, AlbumPalette, DynamicTheme};
+use crate::install;
+use crate::theme::{self, AlbumPalette, AppSettings, DynamicTheme, ThemeStyle};
+use crate::updater::{self, InstallUpdateOutcome, ReleaseInfo, UpdateCheckResult, UpdateProgress};
 use crate::views;
 
 const MAX_NAV_HISTORY: usize = 50;
@@ -30,6 +32,7 @@ pub struct CliOptions {
     pub screenshot: Option<PathBuf>,
     pub demo_view: Option<DemoView>,
     pub demo_cover: Option<DemoCover>,
+    pub demo_scrub_hover: bool,
 }
 
 /// Top-level workspace navigation destination.
@@ -128,6 +131,12 @@ pub enum UiAction {
     ToggleQueueDrawer,
     AdjustLyricsOffset(i64),
     ResetLyricsOffset,
+    SetThemeStyle(ThemeStyle),
+    ToggleStylePicker,
+    CloseStylePicker,
+    CheckForUpdates,
+    InstallAvailableUpdate,
+    InstallDesktopApp,
     DismissToast,
 }
 
@@ -174,6 +183,15 @@ enum AsyncResult {
         previous: LikeStatus,
         result: Result<(), String>,
     },
+    UpdateChecked {
+        manual: bool,
+        result: Result<UpdateCheckResult, String>,
+    },
+    UpdateInstallFinished {
+        release: ReleaseInfo,
+        result: Result<InstallUpdateOutcome, String>,
+    },
+    DesktopAppInstalled(Result<String, String>),
 }
 
 /// Interactive state for the Karaoke Lyrics view & side panel.
@@ -248,6 +266,22 @@ pub struct Toast {
     pub expires_at: Instant,
 }
 
+/// Interactive status for the in-app GitHub Releases updater.
+#[derive(Debug, Clone, Default)]
+pub enum UpdateUiStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseInfo),
+    Downloading {
+        version: String,
+        progress: f32,
+        stage: String,
+    },
+    Applying,
+}
+
 /// State machine for the `--screenshot <path>` verifier hook.
 struct ScreenshotState {
     path: Option<PathBuf>,
@@ -284,11 +318,22 @@ pub struct YtMusicApp {
     async_rx: mpsc::UnboundedReceiver<AsyncResult>,
 
     pub art_cache: ArtCache,
+    pub brand_icon_texture: Option<egui::TextureHandle>,
     pub dynamic_theme: DynamicTheme,
+    pub theme_style: ThemeStyle,
+    pub show_style_picker: bool,
+    pub style_button_rect: Option<egui::Rect>,
     pub snapshot: PlaybackSnapshot,
     snapshot_pos_updated_at: Instant,
     window_minimized: Arc<AtomicBool>,
     pub demo_mode: bool,
+    pub demo_scrub_hover: bool,
+
+    // In-app updater & desktop integration state
+    pub update_status: UpdateUiStatus,
+    update_progress_rx: Option<mpsc::UnboundedReceiver<UpdateProgress>>,
+    pub installed_as_app: bool,
+    pub installing_app: bool,
 
     // Navigation & browser-style history
     pub active_tab: NavTab,
@@ -378,11 +423,26 @@ impl YtMusicApp {
 
         let art_cache = ArtCache::new(rt_handle.clone());
         let demo_mode = cli.demo_view.is_some();
+        let demo_scrub_hover = cli.demo_scrub_hover;
+        let saved_settings = if demo_mode {
+            AppSettings::default()
+        } else {
+            theme::load_settings()
+        };
+        let brand_icon_texture = theme::load_brand_icon_color_image().map(|img| {
+            ctx.load_texture("resona_brand_icon", img, egui::TextureOptions::LINEAR)
+        });
 
         // Prevent persisted user scroll/widget memory (app.ron) from leaking into demo or screenshot runs.
         if demo_mode || cli.screenshot.is_some() {
             ctx.memory_mut(|m| m.data.clear());
         }
+
+        let installed_as_app = if demo_mode || cli.screenshot.is_some() {
+            true
+        } else {
+            install::is_installed_as_app()
+        };
 
         let mut app = Self {
             rt_handle,
@@ -393,11 +453,20 @@ impl YtMusicApp {
             async_tx,
             async_rx,
             art_cache,
+            brand_icon_texture,
             dynamic_theme: DynamicTheme::default(),
+            theme_style: saved_settings.theme_style,
+            show_style_picker: false,
+            style_button_rect: None,
             snapshot: initial_snapshot,
             snapshot_pos_updated_at: Instant::now(),
             window_minimized,
             demo_mode,
+            demo_scrub_hover,
+            update_status: UpdateUiStatus::Idle,
+            update_progress_rx: None,
+            installed_as_app,
+            installing_app: false,
             active_tab: NavTab::Discover,
             discover_mode: DiscoverMode::Home,
             show_karaoke_panel: false,
@@ -445,6 +514,9 @@ impl YtMusicApp {
         } else {
             app.spawn_load_session(ctx);
             app.spawn_load_home(ctx, DiscoverMode::Home, false);
+            if !app.screenshot.is_active() {
+                app.spawn_check_updates(ctx, false);
+            }
         }
 
         app
@@ -549,20 +621,52 @@ impl YtMusicApp {
                 self.snapshot.current_track = None;
                 self.snapshot.status = PlaybackStatus::Stopped;
             }
+            DemoView::Style => {
+                self.active_tab = NavTab::Discover;
+                self.discover_mode = DiscoverMode::Home;
+                self.show_style_picker = true;
+                set_active_demo_track(0, 62_000);
+            }
         }
 
         if let Some(cover) = cover_override {
             let url = cover.demo_url().to_owned();
+            let mut active_vid = None;
             if let Some(cur) = self.snapshot.current_track.as_mut() {
                 cur.thumbnail_url = Some(url.clone());
+                active_vid = Some(cur.video_id.clone());
             } else if let Some(first) = self.snapshot.queue.first().cloned() {
                 let mut t = first;
                 t.thumbnail_url = Some(url.clone());
+                active_vid = Some(t.video_id.clone());
                 self.snapshot.current_track = Some(t);
             }
             if let Some(idx) = self.snapshot.queue_index {
                 if let Some(qt) = self.snapshot.queue.get_mut(idx) {
-                    qt.thumbnail_url = Some(url);
+                    qt.thumbnail_url = Some(url.clone());
+                }
+            }
+            if let Some(vid) = active_vid {
+                for section in self
+                    .home_feed
+                    .sections
+                    .iter_mut()
+                    .chain(self.explore_feed.sections.iter_mut())
+                {
+                    for item in &mut section.items {
+                        if let HomeItem::Track(t) = item {
+                            if t.video_id == vid {
+                                t.thumbnail_url = Some(url.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(liked) = self.liked_songs.as_mut() {
+                    for t in &mut liked.tracks {
+                        if t.video_id == vid {
+                            t.thumbnail_url = Some(url.clone());
+                        }
+                    }
                 }
             }
         }
@@ -628,6 +732,13 @@ impl YtMusicApp {
             || self.auth_modal.submitting
             || self.auth_modal.browser_signing_in
             || self.art_cache.has_in_flight()
+            || self.installing_app
+            || matches!(
+                self.update_status,
+                UpdateUiStatus::Checking
+                    | UpdateUiStatus::Downloading { .. }
+                    | UpdateUiStatus::Applying
+            )
     }
 
     fn show_toast(&mut self, message: impl Into<String>, is_error: bool, suggest_sign_in: bool) {
@@ -641,8 +752,16 @@ impl YtMusicApp {
         });
     }
 
-    /// Determines the active artwork source and updates/ticks `DynamicTheme`.
+    /// Determines the active artwork source (or locked user ThemeStyle preset) and updates/ticks `DynamicTheme`.
     fn sync_dynamic_theme(&mut self, ctx: &egui::Context, minimized: bool) {
+        if let Some(preset) = self.theme_style.preset_palette() {
+            let key = format!("preset:{:?}", self.theme_style);
+            self.dynamic_theme
+                .set_target(Some(&key), preset, self.demo_mode);
+            self.dynamic_theme.tick(ctx, minimized);
+            return;
+        }
+
         let theme_art_url: Option<String> = self
             .snapshot
             .current_track
@@ -915,7 +1034,7 @@ impl YtMusicApp {
             browse_id: browse_id.unwrap_or("UC_DEMO_ARTIST").to_owned(),
             name: name.to_owned(),
             description: Some(format!(
-                "{name} — studio recording artist on YouTube Music Fast demo catalog."
+                "{name} — studio recording artist on Resona demo catalog."
             )),
             subscribers: Some("840K subscribers · 1.6M monthly listeners".to_owned()),
             thumbnail_url: Some(format!("demo://avatar_{name}")),
@@ -973,6 +1092,44 @@ impl YtMusicApp {
     }
 
     fn drain_async_results(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &mut self.update_progress_rx {
+            while let Ok(progress) = rx.try_recv() {
+                match progress {
+                    UpdateProgress::Downloading { downloaded, total } => {
+                        let frac = match total {
+                            Some(t) if t > 0 => (downloaded as f32 / t as f32).clamp(0.0, 1.0),
+                            _ => 0.0,
+                        };
+                        let pct = (frac * 100.0).round() as u32;
+                        let version = match &self.update_status {
+                            UpdateUiStatus::Downloading { version, .. } => version.clone(),
+                            UpdateUiStatus::Available(rel) => rel.version.clone(),
+                            _ => String::new(),
+                        };
+                        self.update_status = UpdateUiStatus::Downloading {
+                            version,
+                            progress: frac,
+                            stage: format!("{pct}%"),
+                        };
+                    }
+                    UpdateProgress::Verifying => {
+                        let version = match &self.update_status {
+                            UpdateUiStatus::Downloading { version, .. } => version.clone(),
+                            _ => String::new(),
+                        };
+                        self.update_status = UpdateUiStatus::Downloading {
+                            version,
+                            progress: 1.0,
+                            stage: "Verifying…".to_owned(),
+                        };
+                    }
+                    UpdateProgress::Installing | UpdateProgress::ReadyToRestart => {
+                        self.update_status = UpdateUiStatus::Applying;
+                    }
+                }
+            }
+        }
+
         while let Ok(msg) = self.async_rx.try_recv() {
             match msg {
                 AsyncResult::SessionLoaded(res) => {
@@ -1218,6 +1375,74 @@ impl YtMusicApp {
                             }
                         }
                         self.show_toast(format!("Could not update rating: {err}"), true, false);
+                    }
+                }
+                AsyncResult::UpdateChecked { manual, result } => match result {
+                    Ok(UpdateCheckResult::UpdateAvailable(rel)) => {
+                        let ver = rel.version.clone();
+                        self.update_status = UpdateUiStatus::Available(rel);
+                        if manual {
+                            self.show_toast(
+                                format!("Resona v{ver} is available — click Update in the sidebar"),
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                    Ok(UpdateCheckResult::UpToDate { current }) => {
+                        self.update_status = UpdateUiStatus::UpToDate;
+                        if manual {
+                            self.show_toast(
+                                format!("Resona v{current} is up to date"),
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.update_status = UpdateUiStatus::Idle;
+                        if manual {
+                            self.show_toast(
+                                format!("Update check failed: {err}"),
+                                true,
+                                false,
+                            );
+                        } else {
+                            tracing::debug!(error = %err, "background update check skipped");
+                        }
+                    }
+                },
+                AsyncResult::UpdateInstallFinished { release, result } => {
+                    self.update_progress_rx = None;
+                    match result {
+                        Ok(InstallUpdateOutcome::Relaunched) => {
+                            self.update_status = UpdateUiStatus::Applying;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Ok(InstallUpdateOutcome::ExternalInstallRequired {
+                            release_url,
+                            reason,
+                        }) => {
+                            self.update_status = UpdateUiStatus::Available(release);
+                            ctx.open_url(egui::OpenUrl::new_tab(release_url));
+                            self.show_toast(reason, false, false);
+                        }
+                        Err(err) => {
+                            self.update_status = UpdateUiStatus::Available(release);
+                            self.show_toast(format!("Update failed: {err}"), true, false);
+                        }
+                    }
+                }
+                AsyncResult::DesktopAppInstalled(result) => {
+                    self.installing_app = false;
+                    match result {
+                        Ok(msg) => {
+                            self.installed_as_app = true;
+                            self.show_toast(msg, false, false);
+                        }
+                        Err(err) => {
+                            self.show_toast(format!("Install failed: {err}"), true, false);
+                        }
                     }
                 }
             }
@@ -1546,6 +1771,76 @@ impl YtMusicApp {
                 previous,
                 result: res,
             });
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_check_updates(&mut self, ctx: &egui::Context, manual: bool) {
+        if matches!(
+            self.update_status,
+            UpdateUiStatus::Checking
+                | UpdateUiStatus::Downloading { .. }
+                | UpdateUiStatus::Applying
+        ) {
+            return;
+        }
+        if manual {
+            self.update_status = UpdateUiStatus::Checking;
+        }
+        let tx = self.async_tx.clone();
+        let ctx = ctx.clone();
+        self.rt_handle.spawn(async move {
+            let res = updater::check_latest_release().await;
+            let _ = tx.send(AsyncResult::UpdateChecked {
+                manual,
+                result: res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_install_update(&mut self, ctx: &egui::Context, release: ReleaseInfo) {
+        let (prog_tx, prog_rx) = mpsc::unbounded_channel();
+        self.update_progress_rx = Some(prog_rx);
+        self.update_status = UpdateUiStatus::Downloading {
+            version: release.version.clone(),
+            progress: 0.0,
+            stage: "0%".to_owned(),
+        };
+
+        let tx = self.async_tx.clone();
+        let ctx = ctx.clone();
+        self.rt_handle.spawn(async move {
+            // Relay progress updates while waking the UI cleanly on each chunk.
+            let (inner_tx, mut inner_rx) = mpsc::unbounded_channel();
+            let ctx_prog = ctx.clone();
+            let relay = tokio::spawn(async move {
+                while let Some(p) = inner_rx.recv().await {
+                    let _ = prog_tx.send(p);
+                    ctx_prog.request_repaint();
+                }
+            });
+
+            let res = updater::download_and_install_update(&release, Some(inner_tx)).await;
+            let _ = relay.await;
+            let _ = tx.send(AsyncResult::UpdateInstallFinished {
+                release,
+                result: res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_install_desktop_app(&mut self, ctx: &egui::Context) {
+        if self.installing_app {
+            return;
+        }
+        self.installing_app = true;
+        let tx = self.async_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = install::install_app();
+            let _ = tx.send(AsyncResult::DesktopAppInstalled(res));
             ctx.request_repaint();
         });
     }
@@ -1955,6 +2250,39 @@ impl YtMusicApp {
                 UiAction::ResetLyricsOffset => {
                     self.lyrics_state.offset_ms = 0;
                 }
+                UiAction::SetThemeStyle(style) => {
+                    self.theme_style = style;
+                    if !self.demo_mode {
+                        theme::save_settings(&AppSettings { theme_style: style });
+                    }
+                }
+                UiAction::ToggleStylePicker => {
+                    self.show_style_picker = !self.show_style_picker;
+                }
+                UiAction::CloseStylePicker => {
+                    self.show_style_picker = false;
+                }
+                UiAction::CheckForUpdates => {
+                    if !self.demo_mode {
+                        self.spawn_check_updates(ctx, true);
+                    } else {
+                        self.show_toast(
+                            format!("Resona v{} is up to date", updater::CURRENT_VERSION),
+                            false,
+                            false,
+                        );
+                    }
+                }
+                UiAction::InstallAvailableUpdate => {
+                    if let UpdateUiStatus::Available(release) = self.update_status.clone() {
+                        self.spawn_install_update(ctx, release);
+                    }
+                }
+                UiAction::InstallDesktopApp => {
+                    if !self.demo_mode {
+                        self.spawn_install_desktop_app(ctx);
+                    }
+                }
                 UiAction::DismissToast => {
                     self.toast = None;
                 }
@@ -2126,6 +2454,11 @@ impl YtMusicApp {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 actions.push(UiAction::CloseAuthModal);
             }
+            return;
+        }
+
+        if self.show_style_picker && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            actions.push(UiAction::CloseStylePicker);
             return;
         }
 
@@ -2381,7 +2714,12 @@ impl eframe::App for YtMusicApp {
                 }
             });
 
-        // 5. Auth modal overlay (if open)
+        // 5. Floating Theme Style picker popover (if open)
+        if self.show_style_picker {
+            views::sidebar::render_style_picker_popover(self, ctx, &mut actions);
+        }
+
+        // 6. Auth modal overlay (if open)
         if self.auth_modal.open {
             views::auth_modal::render(self, ctx, &mut actions);
         }
