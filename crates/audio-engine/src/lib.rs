@@ -1,9 +1,18 @@
+pub mod decoder;
+pub mod engine;
+pub mod media_controls;
+pub mod output;
+pub mod stream;
+
 use std::sync::Arc;
 
 use raw_window_handle::RawWindowHandle;
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc, watch};
 use ytm_core::{AudioCommand, AudioEvent, PlaybackSnapshot, StreamResolver, YtmError};
+
+use crate::engine::EngineActor;
+use crate::media_controls::OsMediaControls;
 
 /// Cloneable handle to the background audio playback engine actor.
 #[derive(Clone)]
@@ -14,9 +23,9 @@ pub struct AudioEngineHandle {
 
 impl AudioEngineHandle {
     pub fn spawn(
-        _rt_handle: Handle,
-        _resolver: Arc<dyn StreamResolver>,
-        _window_handle: Option<RawWindowHandle>,
+        rt_handle: Handle,
+        resolver: Arc<dyn StreamResolver>,
+        window_handle: Option<RawWindowHandle>,
     ) -> Result<
         (
             Self,
@@ -25,9 +34,25 @@ impl AudioEngineHandle {
         ),
         YtmError,
     > {
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        let (_snapshot_tx, snapshot_rx) = watch::channel(PlaybackSnapshot::default());
-        let (_event_tx, event_rx) = broadcast::channel(64);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (snapshot_tx, snapshot_rx) = watch::channel(PlaybackSnapshot::default());
+        let (event_tx, event_rx) = broadcast::channel(64);
+
+        // Initialize OS media controls on caller thread (required on Windows for HWND/SMTC).
+        let media_controls =
+            OsMediaControls::new(window_handle, cmd_tx.clone(), snapshot_rx.clone());
+
+        let actor = EngineActor::new(
+            rt_handle.clone(),
+            resolver,
+            cmd_rx,
+            snapshot_tx,
+            event_tx,
+            media_controls,
+        );
+
+        rt_handle.spawn(actor.run());
+
         let handle = Self {
             cmd_tx,
             snapshot_rx: snapshot_rx.clone(),
