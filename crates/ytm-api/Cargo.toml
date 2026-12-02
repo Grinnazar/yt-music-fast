@@ -1,0 +1,17 @@
+[package]
+name = "ytm-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ytm-core.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+hex.workspace = true
+url.workspace = true
+directories.workspace = true
+tracing.workspace = true
