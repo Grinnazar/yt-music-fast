@@ -25,7 +25,7 @@ An ultra-lightweight, native desktop YouTube Music client written in **pure Rust
 - **Native OS Media Controls**: Pure-Rust MPRIS (`zbus`) on Linux and native Windows SMTC (`HWND`) on Windows 10/11 for hardware media keys and OS now-playing overlays.
 - **Modular 4-Crate Workspace**:
   - `crates/ytm-core`: Shared domain models, errors, and `StreamResolver` trait.
-  - `crates/ytm-api`: InnerTube API client, transparent browser-paste auth + `SAPISIDHASH`, stream resolver, and dual-source lyrics.
+  - `crates/ytm-api`: InnerTube API client, one-click isolated-browser Google sign-in + manual Cookie/cURL fallback + `SAPISIDHASH`, stream resolver, and dual-source lyrics.
   - `crates/audio-engine`: Bounded 8 MiB HTTP source, `symphonia` decoder, lock-free `rtrb` audio ring buffer, Linux/Windows audio output, and OS media controls.
   - `crates/ui-app`: Native desktop GUI, bounded 64-slot thumbnail texture cache, and CLI hooks.
 
@@ -87,20 +87,19 @@ cargo test -p ytm-api -- --ignored --nocapture
 
 ---
 
-## Transparent Google Sign-In & Privacy
+## One-Click Google Sign-In & Privacy
 
-Guest mode works immediately out of the box for **Discover / Explore**, **Search**, **Radio Queue**, **Playback**, and **Live Karaoke Lyrics**.
+Guest mode works immediately out of the box for **Discover / Explore**, **Search**, **Artist Pages**, **Radio Queue**, **Playback**, and **Live Karaoke Lyrics**.
 
-To access **Liked Songs**, **Library Playlists**, and **Like / Dislike** ratings, sign in via the in-app **Sign In** modal:
+To access **Liked Songs**, **Library Playlists**, and **Like / Dislike** ratings, click **Sign in with Google** in the sidebar:
 
-1. Open [https://music.youtube.com](https://music.youtube.com) in your browser while signed in.
-2. Press **F12** → **Network** → filter by `youtubei` → click any `browse` or `next` request.
-3. Right-click → **Copy as cURL** (bash or cmd), **Copy as fetch**, or copy the `Cookie` header, then paste into the app and click **Connect Account**.
+1. **One-Click Browser Sign-In (Recommended):** Click **Continue in Chrome / Edge / Firefox** — the app opens a clean, isolated temporary login window (supporting native & Flatpak Chrome/Edge/Brave/Chromium and Firefox on Linux and Windows). Sign in to your Google account as normal, and the window automatically closes, wipes its temporary profile, and connects your library.
+2. **Manual Paste Fallback (Advanced):** Expand **Advanced: Paste Cookie / cURL manually** in the sign-in modal if you prefer pasting a DevTools `Copy as cURL`, `Copy as fetch`, or `Cookie` header.
 
 **Zero spyware / zero browser snooping guarantee:**
-- The app **never** reads browser profile directories, SQLite cookie databases, DPAPI blobs, or OS keyrings.
-- Your pasted session is verified against `music.youtube.com/youtubei/v1/account/account_menu` and stored locally at your OS config directory (`session.json`, restricted to `0o700` dir / `0o600` file permissions on Unix; `%APPDATA%\ytmusicfast\yt-music-fast\config\session.json` on Windows).
-- Network traffic is strictly limited to `music.youtube.com`, `www.youtube.com`, `googlevideo.com`, `lrclib.net`, and YouTube thumbnail hosts.
+- The app **never** accesses your personal browser profiles, saved passwords, browsing history, DPAPI blobs, or OS keyrings — one-click sign-in strictly uses a brand-new temporary directory created for that login and deleted immediately afterward.
+- Your session is verified against `music.youtube.com/youtubei/v1/account/account_menu` and stored locally at your OS config directory (`session.json`, restricted to `0o700` dir / `0o600` file permissions on Unix; `%APPDATA%\ytmusicfast\yt-music-fast\config\session.json` on Windows).
+- Network traffic is strictly limited to `music.youtube.com`, `www.youtube.com`, `googlevideo.com`, `lrclib.net`, and YouTube thumbnail hosts (plus loopback `127.0.0.1` CDP only while a Chromium login popup is open).
 - Click **Sign Out** in the sidebar at any time to immediately clear memory and delete `session.json` from disk.
 
 ---

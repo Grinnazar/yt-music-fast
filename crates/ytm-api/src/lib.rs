@@ -1,10 +1,13 @@
 pub mod actions;
 pub mod auth;
 pub mod browse;
+pub mod browser_auth;
 pub mod client;
 pub mod lyrics;
 pub mod player;
 pub mod search;
+
+pub use browser_auth::{detect_installed_browsers, BrowserEngine, DetectedBrowser};
 
 #[cfg(test)]
 mod tests;
@@ -67,6 +70,14 @@ impl YtmClient {
         let mut guard = self.inner.session.write().await;
         *guard = Some(session);
         Ok(account)
+    }
+
+    pub async fn sign_in_with_browser(
+        &self,
+        browser: &DetectedBrowser,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<AccountInfo, YtmError> {
+        browser_auth::sign_in_with_browser(&self.inner, browser, cancel).await
     }
 
     pub async fn sign_out(&self) -> Result<(), YtmError> {

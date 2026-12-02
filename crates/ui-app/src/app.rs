@@ -119,6 +119,8 @@ pub enum UiAction {
     },
     OpenAuthModal,
     CloseAuthModal,
+    StartBrowserSignIn(usize),
+    CancelBrowserSignIn,
     SubmitSignIn(String),
     SignOut,
     ToggleKaraokePanel,
@@ -205,6 +207,11 @@ pub struct AuthModalState {
     pub open: bool,
     pub input: String,
     pub submitting: bool,
+    pub browser_signing_in: bool,
+    pub active_browser_name: Option<String>,
+    pub browser_cancel: Option<Arc<AtomicBool>>,
+    pub detected_browsers: Vec<ytm_api::DetectedBrowser>,
+    pub show_manual: bool,
     pub error: Option<String>,
 }
 
@@ -537,6 +544,8 @@ impl YtMusicApp {
                 self.active_tab = NavTab::Discover;
                 self.account = None;
                 self.auth_modal.open = true;
+                self.auth_modal.detected_browsers = ytm_api::detect_installed_browsers();
+                self.auth_modal.show_manual = self.auth_modal.detected_browsers.is_empty();
                 self.snapshot.current_track = None;
                 self.snapshot.status = PlaybackStatus::Stopped;
             }
@@ -617,6 +626,7 @@ impl YtMusicApp {
             || self.search_loading
             || self.lyrics_state.loading
             || self.auth_modal.submitting
+            || self.auth_modal.browser_signing_in
             || self.art_cache.has_in_flight()
     }
 
@@ -983,7 +993,12 @@ impl YtMusicApp {
                     }
                 }
                 AsyncResult::SignedIn(res) => {
+                    let was_active =
+                        self.auth_modal.submitting || self.auth_modal.browser_signing_in;
                     self.auth_modal.submitting = false;
+                    self.auth_modal.browser_signing_in = false;
+                    self.auth_modal.active_browser_name = None;
+                    self.auth_modal.browser_cancel = None;
                     match res {
                         Ok(account) => {
                             let name = account.name.clone();
@@ -997,7 +1012,9 @@ impl YtMusicApp {
                             self.spawn_load_playlists(ctx);
                         }
                         Err(err) => {
-                            self.auth_modal.error = Some(err);
+                            if was_active {
+                                self.auth_modal.error = Some(err);
+                            }
                         }
                     }
                 }
@@ -1237,6 +1254,37 @@ impl YtMusicApp {
             let _ = tx.send(AsyncResult::SignedIn(res));
             ctx.request_repaint();
         });
+    }
+
+    fn spawn_browser_sign_in(&mut self, ctx: &egui::Context, browser: ytm_api::DetectedBrowser) {
+        if let Some(prev) = self.auth_modal.browser_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.auth_modal.browser_signing_in = true;
+        self.auth_modal.active_browser_name = Some(browser.name.clone());
+        self.auth_modal.browser_cancel = Some(cancel.clone());
+        self.auth_modal.error = None;
+
+        let client = self.client.clone();
+        let tx = self.async_tx.clone();
+        let ctx = ctx.clone();
+        self.rt_handle.spawn(async move {
+            let res = client
+                .sign_in_with_browser(&browser, cancel)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AsyncResult::SignedIn(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn cancel_browser_sign_in(&mut self) {
+        if let Some(cancel) = self.auth_modal.browser_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.auth_modal.browser_signing_in = false;
+        self.auth_modal.active_browser_name = None;
     }
 
     fn spawn_sign_out(&mut self, ctx: &egui::Context) {
@@ -1834,12 +1882,33 @@ impl YtMusicApp {
                 UiAction::OpenAuthModal => {
                     self.auth_modal.open = true;
                     self.auth_modal.error = None;
+                    self.auth_modal.detected_browsers = ytm_api::detect_installed_browsers();
+                    if self.auth_modal.detected_browsers.is_empty() {
+                        self.auth_modal.show_manual = true;
+                    }
                 }
                 UiAction::CloseAuthModal => {
+                    if self.auth_modal.browser_signing_in {
+                        self.cancel_browser_sign_in();
+                    }
                     if !self.auth_modal.submitting {
                         self.auth_modal.open = false;
                         self.auth_modal.error = None;
                     }
+                }
+                UiAction::StartBrowserSignIn(idx) => {
+                    if let Some(browser) = self.auth_modal.detected_browsers.get(idx).cloned() {
+                        if self.demo_mode {
+                            self.auth_modal.browser_signing_in = true;
+                            self.auth_modal.active_browser_name = Some(browser.name);
+                        } else {
+                            self.spawn_browser_sign_in(ctx, browser);
+                        }
+                    }
+                }
+                UiAction::CancelBrowserSignIn => {
+                    self.cancel_browser_sign_in();
+                    self.auth_modal.error = None;
                 }
                 UiAction::SubmitSignIn(raw) => {
                     if raw.trim().is_empty() {
@@ -2335,6 +2404,7 @@ impl eframe::App for YtMusicApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cancel_browser_sign_in();
         self.engine.send(AudioCommand::Shutdown);
     }
 }

@@ -15,3 +15,5 @@ hex.workspace = true
 url.workspace = true
 directories.workspace = true
 tracing.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
