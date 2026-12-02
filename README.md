@@ -4,7 +4,14 @@ An ultra-lightweight, native desktop YouTube Music client written in **pure Rust
 
 ## Highlights & Architecture
 
-- **Zero Browser Engine Overhead**: Native GPU-accelerated `eframe`/`egui` UI instead of Electron/Chromium (measured **94.8 MiB PSS / 72.4 MiB private heap** live on Fedora 45 vs. 300–600 MiB for Electron clients, and **0.00% settled idle CPU**).
+- **Zero Browser Engine Overhead**: Native GPU-accelerated `eframe`/`egui` UI instead of Electron/Chromium (measured **~120 MiB PSS / 97 MiB private dirty** live on Fedora 45 vs. 300–600 MiB for Electron clients, and **0.00% settled idle CPU**).
+- **Dynamic Album-Art Color Theme**:
+  - Off-thread HSL dominant-color extraction on every decoded thumbnail and Artist hero banner drives canvas/surface tints, ambient glows, buttons, and scrub/karaoke accents with WCAG-checked foreground contrast.
+  - Smooth 400 ms ease-out transitions that halt repaints completely once settled or minimized, preserving **0.00% minimized/idle CS2 overhead**.
+- **Interactive UI Polish**:
+  - Per-card album-color hover glows, animated 3-bar equalizer indicator while playing (static when paused), expanding scrub bar with live timestamp preview, right-click track context menus (`Play now`, `Play next`, `Add to queue`, `Go to artist`), and browser-style Back/Forward navigation history (`<` / `>`, `Alt+Left` / `Alt+Right`, mouse side buttons).
+- **Clickable Artist Pages**:
+  - Clickable artist links everywhere (Player Bar, Karaoke stage, Discover, Search, Liked Songs, Playlists/Albums, and Up Next Queue) open full YouTube Music Artist pages featuring hero banner art, subscriber counts, expandable bio, **Top Songs** (+ *See all songs*), **Albums**, **Singles & EPs**, and **Fans Might Also Like** related artists.
 - **Gaming-Friendly Repaint & Audio Policy**:
   - Minimizing the window halts scheduled UI repaints and suppresses background UI wakeups completely.
   - Pausing or stopping playback flushes/pauses the OS audio stream and parks playback threads at **~0% CPU**.
@@ -30,8 +37,8 @@ Pre-built release binaries from this workspace:
 
 | Platform | Path | Size | Notes |
 | --- | --- | --- | --- |
-| **Linux (Fedora x86_64)** | `target/release/yt-music-fast` | ~16.8 MiB | Wayland/X11 + PipeWire/PulseAudio (`dlopen`) |
-| **Windows 10/11 (x86_64)** | `target/x86_64-pc-windows-gnullvm/release/yt-music-fast.exe` | ~11.4 MiB | **100% standalone** — zero external MinGW/runtime DLLs; copy anywhere and run |
+| **Linux (Fedora x86_64)** | `target/release/yt-music-fast` | ~17.1 MiB | Wayland/X11 + PipeWire/PulseAudio (`dlopen`) |
+| **Windows 10/11 (x86_64)** | `target/x86_64-pc-windows-gnullvm/release/yt-music-fast.exe` | ~11.6 MiB | **100% standalone** — zero external MinGW/runtime DLLs; copy anywhere and run |
 
 ```bash
 # Run on Linux
@@ -109,6 +116,7 @@ Active whenever no text field is focused:
 | `Up` / `Down` | Volume up / down 5% |
 | `L` | Toggle Live Karaoke Lyrics view |
 | `Q` | Toggle Up Next Queue drawer |
+| `Alt+Left` / `Alt+Right` | Navigate Back / Forward through page history |
 | `Ctrl+F` | Focus Search bar (works from anywhere) |
 
 ## CLI Options
@@ -117,7 +125,8 @@ Active whenever no text field is focused:
 yt-music-fast [OPTIONS]
 
 OPTIONS:
-    --screenshot <path>                             Render, save PNG screenshot, and exit
-    --demo-view <home|liked|playlists|karaoke|auth> Seed deterministic demo data for UI preview
-    -h, --help                                      Print help message
+    --screenshot <path>                                           Render, save PNG screenshot, and exit
+    --demo-view <home|liked|playlists|karaoke|artist|search|auth> Seed deterministic demo data for UI preview
+    --demo-cover <indigo|emerald|amber|crimson|magenta|cyan|violet> Select demo cover art palette
+    -h, --help                                                    Print help message
 ```

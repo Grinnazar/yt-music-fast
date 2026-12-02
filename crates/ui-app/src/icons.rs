@@ -5,7 +5,7 @@ use egui::{
     StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
-use crate::theme;
+use crate::theme::{self, AlbumPalette};
 
 /// Crisp DPI-independent vector icons painted directly with `egui::Painter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,15 +32,20 @@ pub enum Icon {
     Playlist,
     Search,
     User,
+    Artist,
     MusicNote,
     Refresh,
     Back,
+    Forward,
     Close,
     Plus,
     PlayNext,
     SignOut,
     SignIn,
     Expand,
+    Verified,
+    ChevronDown,
+    ChevronUp,
 }
 
 /// Paint a crisp vector icon inside `rect` using `color`.
@@ -64,8 +69,14 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let bar_h = s * 0.64;
             let gap = s * 0.14;
             let cr = CornerRadius::same((bar_w * 0.35).round().max(1.0) as u8);
-            let left = Rect::from_center_size(pos2(c.x - gap * 0.5 - bar_w * 0.5, c.y), vec2(bar_w, bar_h));
-            let right = Rect::from_center_size(pos2(c.x + gap * 0.5 + bar_w * 0.5, c.y), vec2(bar_w, bar_h));
+            let left = Rect::from_center_size(
+                pos2(c.x - gap * 0.5 - bar_w * 0.5, c.y),
+                vec2(bar_w, bar_h),
+            );
+            let right = Rect::from_center_size(
+                pos2(c.x + gap * 0.5 + bar_w * 0.5, c.y),
+                vec2(bar_w, bar_h),
+            );
             painter.rect_filled(left, cr, color);
             painter.rect_filled(right, cr, color);
         }
@@ -96,9 +107,14 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let x3 = c.x + s * 0.34;
             let yt = c.y - s * 0.22;
             let yb = c.y + s * 0.22;
-            painter.add(Shape::line(vec![pos2(x0, yt), pos2(x1, yt), pos2(x2, yb), pos2(x3, yb)], stroke));
-            painter.add(Shape::line(vec![pos2(x0, yb), pos2(x1, yb), pos2(x2, yt), pos2(x3, yt)], stroke));
-            // Arrowheads on right ends
+            painter.add(Shape::line(
+                vec![pos2(x0, yt), pos2(x1, yt), pos2(x2, yb), pos2(x3, yb)],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![pos2(x0, yb), pos2(x1, yb), pos2(x2, yt), pos2(x3, yt)],
+                stroke,
+            ));
             let ah = s * 0.12;
             painter.line_segment([pos2(x3 - ah, yt - ah * 0.8), pos2(x3, yt)], stroke);
             painter.line_segment([pos2(x3 - ah, yt + ah * 0.8), pos2(x3, yt)], stroke);
@@ -110,21 +126,17 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let x1 = c.x + s * 0.34;
             let yt = c.y - s * 0.22;
             let yb = c.y + s * 0.22;
-            // Top loop segment -> right
             painter.add(Shape::line(
                 vec![pos2(x0, c.y - s * 0.04), pos2(x0, yt), pos2(x1, yt)],
                 stroke,
             ));
-            // Bottom loop segment -> left
             painter.add(Shape::line(
                 vec![pos2(x1, c.y + s * 0.04), pos2(x1, yb), pos2(x0, yb)],
                 stroke,
             ));
             let ah = s * 0.12;
-            // Top-right arrow
             painter.line_segment([pos2(x1 - ah, yt - ah * 0.8), pos2(x1, yt)], stroke);
             painter.line_segment([pos2(x1 - ah, yt + ah * 0.8), pos2(x1, yt)], stroke);
-            // Bottom-left arrow
             painter.line_segment([pos2(x0 + ah, yb - ah * 0.8), pos2(x0, yb)], stroke);
             painter.line_segment([pos2(x0 + ah, yb + ah * 0.8), pos2(x0, yb)], stroke);
 
@@ -141,14 +153,12 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             paint_thumb(painter, c, s, true, filled, color, stroke);
         }
         Icon::Microphone => {
-            // Capsule head
             let cap = Rect::from_center_size(
                 pos2(c.x, c.y - s * 0.12),
                 vec2(s * 0.28, s * 0.44),
             );
             let cr = CornerRadius::same((s * 0.14).round().max(2.0) as u8);
             painter.rect_stroke(cap, cr, stroke, StrokeKind::Middle);
-            // Cradle arc
             let mut arc = Vec::with_capacity(13);
             let r = s * 0.25;
             for i in 0..=12 {
@@ -156,10 +166,15 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 arc.push(pos2(c.x + a.cos() * r, c.y - s * 0.02 + a.sin() * r));
             }
             painter.add(Shape::line(arc, stroke));
-            // Stem + base
-            painter.line_segment([pos2(c.x, c.y + s * 0.23), pos2(c.x, c.y + s * 0.38)], stroke);
             painter.line_segment(
-                [pos2(c.x - s * 0.18, c.y + s * 0.38), pos2(c.x + s * 0.18, c.y + s * 0.38)],
+                [pos2(c.x, c.y + s * 0.23), pos2(c.x, c.y + s * 0.38)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.18, c.y + s * 0.38),
+                    pos2(c.x + s * 0.18, c.y + s * 0.38),
+                ],
                 stroke,
             );
         }
@@ -168,8 +183,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let x1 = c.x + s * 0.34;
             painter.line_segment([pos2(x0, c.y - s * 0.24), pos2(x1, c.y - s * 0.24)], stroke);
             painter.line_segment([pos2(x0, c.y), pos2(x1, c.y)], stroke);
-            painter.line_segment([pos2(x0, c.y + s * 0.24), pos2(c.x + s * 0.04, c.y + s * 0.24)], stroke);
-            // Small play triangle at bottom-right
+            painter.line_segment(
+                [pos2(x0, c.y + s * 0.24), pos2(c.x + s * 0.04, c.y + s * 0.24)],
+                stroke,
+            );
             let tri = vec![
                 pos2(c.x + s * 0.14, c.y + s * 0.12),
                 pos2(c.x + s * 0.36, c.y + s * 0.24),
@@ -178,7 +195,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
         }
         Icon::VolumeHigh | Icon::VolumeLow | Icon::VolumeMute => {
-            // Speaker cone
             let pts = vec![
                 pos2(c.x - s * 0.34, c.y - s * 0.12),
                 pos2(c.x - s * 0.16, c.y - s * 0.12),
@@ -209,7 +225,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             }
         }
         Icon::Home => {
-            // Compass / Discover icon: crisp circle + tilted diamond needle
             painter.circle_stroke(c, s * 0.36, stroke);
             let needle = vec![
                 pos2(c.x + s * 0.17, c.y - s * 0.17),
@@ -228,11 +243,16 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let x1 = c.x + s * 0.12;
             painter.line_segment([pos2(x0, c.y - s * 0.24), pos2(x1, c.y - s * 0.24)], stroke);
             painter.line_segment([pos2(x0, c.y - s * 0.02), pos2(x1, c.y - s * 0.02)], stroke);
-            painter.line_segment([pos2(x0, c.y + s * 0.20), pos2(c.x - s * 0.02, c.y + s * 0.20)], stroke);
-            // Note stem & head on right
+            painter.line_segment(
+                [pos2(x0, c.y + s * 0.20), pos2(c.x - s * 0.02, c.y + s * 0.20)],
+                stroke,
+            );
             let nx = c.x + s * 0.26;
             painter.line_segment([pos2(nx, c.y - s * 0.22), pos2(nx, c.y + s * 0.20)], stroke);
-            painter.line_segment([pos2(nx, c.y - s * 0.22), pos2(nx + s * 0.13, c.y - s * 0.15)], stroke);
+            painter.line_segment(
+                [pos2(nx, c.y - s * 0.22), pos2(nx + s * 0.13, c.y - s * 0.15)],
+                stroke,
+            );
             painter.circle_filled(pos2(nx - s * 0.07, c.y + s * 0.22), s * 0.10, color);
         }
         Icon::Search => {
@@ -255,6 +275,27 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             }
             painter.add(Shape::line(shoulders, stroke));
         }
+        Icon::Artist => {
+            // Silhouette + small studio music note accent
+            painter.circle_stroke(pos2(c.x - s * 0.08, c.y - s * 0.16), s * 0.14, stroke);
+            let mut shoulders = Vec::with_capacity(11);
+            for i in 0..=10 {
+                let t = i as f32 / 10.0;
+                let a = std::f32::consts::PI * (1.0 + t);
+                shoulders.push(pos2(
+                    c.x - s * 0.08 + a.cos() * s * 0.26,
+                    c.y + s * 0.34 + a.sin() * s * 0.20,
+                ));
+            }
+            painter.add(Shape::line(shoulders, stroke));
+            let nx = c.x + s * 0.28;
+            painter.line_segment([pos2(nx, c.y - s * 0.24), pos2(nx, c.y + s * 0.06)], stroke);
+            painter.line_segment(
+                [pos2(nx, c.y - s * 0.24), pos2(nx + s * 0.12, c.y - s * 0.18)],
+                stroke,
+            );
+            painter.circle_filled(pos2(nx - s * 0.06, c.y + s * 0.08), s * 0.08, color);
+        }
         Icon::MusicNote => {
             let x1 = c.x - s * 0.10;
             let x2 = c.x + s * 0.24;
@@ -262,12 +303,12 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let yt2 = c.y - s * 0.32;
             let yb1 = c.y + s * 0.22;
             let yb2 = c.y + s * 0.14;
-            // Beam
-            painter.line_segment([pos2(x1, yt1), pos2(x2, yt2)], Stroke::new(stroke_w * 1.4, color));
-            // Stems
+            painter.line_segment(
+                [pos2(x1, yt1), pos2(x2, yt2)],
+                Stroke::new(stroke_w * 1.4, color),
+            );
             painter.line_segment([pos2(x1, yt1), pos2(x1, yb1)], stroke);
             painter.line_segment([pos2(x2, yt2), pos2(x2, yb2)], stroke);
-            // Note heads
             painter.circle_filled(pos2(x1 - s * 0.07, yb1), s * 0.10, color);
             painter.circle_filled(pos2(x2 - s * 0.07, yb2), s * 0.10, color);
         }
@@ -284,11 +325,18 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([tip, tip + vec2(-s * 0.01, -s * 0.15)], stroke);
         }
         Icon::Back => {
-            let xl = c.x - s * 0.28;
-            let xr = c.x + s * 0.28;
+            let xl = c.x - s * 0.24;
+            let xr = c.x + s * 0.24;
             painter.line_segment([pos2(xl, c.y), pos2(xr, c.y)], stroke);
             painter.line_segment([pos2(xl, c.y), pos2(xl + s * 0.22, c.y - s * 0.22)], stroke);
             painter.line_segment([pos2(xl, c.y), pos2(xl + s * 0.22, c.y + s * 0.22)], stroke);
+        }
+        Icon::Forward => {
+            let xl = c.x - s * 0.24;
+            let xr = c.x + s * 0.24;
+            painter.line_segment([pos2(xl, c.y), pos2(xr, c.y)], stroke);
+            painter.line_segment([pos2(xr, c.y), pos2(xr - s * 0.22, c.y - s * 0.22)], stroke);
+            painter.line_segment([pos2(xr, c.y), pos2(xr - s * 0.22, c.y + s * 0.22)], stroke);
         }
         Icon::Close => {
             let d = s * 0.24;
@@ -371,17 +419,105 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Expand => {
             let d = s * 0.30;
             let arm = s * 0.18;
-            // Top-right corner
             painter.add(Shape::line(
-                vec![pos2(c.x + d - arm, c.y - d), pos2(c.x + d, c.y - d), pos2(c.x + d, c.y - d + arm)],
+                vec![
+                    pos2(c.x + d - arm, c.y - d),
+                    pos2(c.x + d, c.y - d),
+                    pos2(c.x + d, c.y - d + arm),
+                ],
                 stroke,
             ));
-            // Bottom-left corner
             painter.add(Shape::line(
-                vec![pos2(c.x - d + arm, c.y + d), pos2(c.x - d, c.y + d), pos2(c.x - d, c.y + d - arm)],
+                vec![
+                    pos2(c.x - d + arm, c.y + d),
+                    pos2(c.x - d, c.y + d),
+                    pos2(c.x - d, c.y + d - arm),
+                ],
                 stroke,
             ));
         }
+        Icon::Verified => {
+            // Crisp badge seal circle + inner checkmark
+            painter.circle_filled(c, s * 0.42, color);
+            let check_color = theme::contrast_foreground(color);
+            let check_stroke = Stroke::new((s * 0.13).clamp(1.4, 2.2), check_color);
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - s * 0.19, c.y + s * 0.01),
+                    pos2(c.x - s * 0.04, c.y + s * 0.16),
+                    pos2(c.x + s * 0.21, c.y - s * 0.14),
+                ],
+                check_stroke,
+            ));
+        }
+        Icon::ChevronDown => {
+            let dx = s * 0.25;
+            let dy = s * 0.14;
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - dx, c.y - dy),
+                    pos2(c.x, c.y + dy),
+                    pos2(c.x + dx, c.y - dy),
+                ],
+                stroke,
+            ));
+        }
+        Icon::ChevronUp => {
+            let dx = s * 0.25;
+            let dy = s * 0.14;
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - dx, c.y + dy),
+                    pos2(c.x, c.y - dy),
+                    pos2(c.x + dx, c.y + dy),
+                ],
+                stroke,
+            ));
+        }
+    }
+}
+
+/// Paints 3 sleek vertical studio equalizer bars inside `rect` using `color`.
+/// Animates organically when `playing == true`; shows clean balanced static bars when paused.
+pub fn paint_equalizer_bars(
+    painter: &Painter,
+    rect: Rect,
+    color: Color32,
+    playing: bool,
+    time_secs: f64,
+) {
+    let w = rect.width();
+    let h = rect.height();
+    if w <= 2.0 || h <= 2.0 {
+        return;
+    }
+
+    let bar_w = (w * 0.22).clamp(2.2, 4.0);
+    let gap = ((w - bar_w * 3.0) * 0.5).clamp(1.6, 3.5);
+    let total_w = bar_w * 3.0 + gap * 2.0;
+    let start_x = rect.center().x - total_w * 0.5;
+    let bottom_y = rect.max.y;
+
+    let heights: [f32; 3] = if playing {
+        let t = time_secs as f32;
+        [
+            0.28 + 0.68 * ((t * 5.6).sin() * 0.5 + 0.5) * 0.72
+                + 0.28 * ((t * 9.1 + 0.8).sin() * 0.5 + 0.5),
+            0.34 + 0.64 * ((t * 6.8 + 1.9).sin() * 0.5 + 0.5) * 0.74
+                + 0.26 * ((t * 11.3 + 2.4).cos() * 0.5 + 0.5),
+            0.24 + 0.72 * ((t * 5.1 + 3.7).sin() * 0.5 + 0.5) * 0.70
+                + 0.30 * ((t * 8.4 + 4.1).sin() * 0.5 + 0.5),
+        ]
+    } else {
+        [0.40, 0.78, 0.54]
+    };
+
+    let cr = CornerRadius::same((bar_w * 0.45).round().max(1.0) as u8);
+    for (i, frac) in heights.iter().enumerate() {
+        let bar_h = (h * frac.clamp(0.18, 1.0)).max(2.5);
+        let x = start_x + i as f32 * (bar_w + gap);
+        let bar_rect = Rect::from_min_max(pos2(x, bottom_y - bar_h), pos2(x + bar_w, bottom_y));
+        painter.rect_filled(bar_rect, cr, color);
     }
 }
 
@@ -406,7 +542,6 @@ fn paint_thumb(
     let flip = if down { -1.0 } else { 1.0 };
     let p = |dx: f32, dy: f32| pos2(c.x + dx * s, c.y + dy * s * flip);
 
-    // Cuff on left
     let cuff = Rect::from_two_pos(p(-0.36, -0.06), p(-0.20, 0.32));
     if filled {
         painter.rect_filled(cuff, CornerRadius::same(1), color);
@@ -414,7 +549,6 @@ fn paint_thumb(
         painter.rect_stroke(cuff, CornerRadius::same(1), stroke, StrokeKind::Middle);
     }
 
-    // Palm + thumb silhouette
     let outline = vec![
         p(-0.16, -0.04),
         p(-0.02, -0.34),
@@ -427,8 +561,12 @@ fn paint_thumb(
     ];
 
     if filled {
-        // Decompose into two convex polygons (palm + thumb)
-        let thumb_poly = vec![p(-0.16, -0.04), p(-0.02, -0.34), p(0.08, -0.32), p(0.06, -0.04)];
+        let thumb_poly = vec![
+            p(-0.16, -0.04),
+            p(-0.02, -0.34),
+            p(0.08, -0.32),
+            p(0.06, -0.04),
+        ];
         let palm_poly = vec![
             p(-0.16, -0.06),
             p(0.32, -0.06),
@@ -452,7 +590,6 @@ fn paint_heart(
     stroke: Stroke,
 ) {
     if filled {
-        // Two lobes + lower triangle
         let lobe_r = r * 0.56;
         let left_c = pos2(c.x - r * 0.44, c.y - r * 0.22);
         let right_c = pos2(c.x + r * 0.44, c.y - r * 0.22);
@@ -469,14 +606,17 @@ fn paint_heart(
         for i in 0..28 {
             let t = (i as f32 / 28.0) * TAU;
             let x = 16.0 * t.sin().powi(3);
-            let y = -(13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos());
+            let y = -(13.0 * t.cos()
+                - 5.0 * (2.0 * t).cos()
+                - 2.0 * (3.0 * t).cos()
+                - (4.0 * t).cos());
             pts.push(pos2(c.x + x * (r / 16.5), c.y + y * (r / 16.5)));
         }
         painter.add(Shape::closed_line(pts, stroke));
     }
 }
 
-/// Interactive square vector icon button with crisp hover pill and tooltip.
+/// Interactive circular vector icon button with smooth hover halo, subtle scale feedback, and tooltip.
 #[allow(clippy::too_many_arguments)]
 pub fn icon_button(
     ui: &mut Ui,
@@ -489,20 +629,27 @@ pub fn icon_button(
     tooltip: &str,
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(button_size), Sense::click());
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let enabled = ui.is_enabled();
+    let response = if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    };
 
     if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        let bg = if let Some(bg) = active_bg {
-            if hovered {
-                theme::BORDER_SUBTLE
+        let hovered = enabled && response.hovered();
+        let hover_t = ui.ctx().animate_bool_with_time(response.id, hovered, 0.12);
+
+        let base_bg = active_bg.unwrap_or(Color32::TRANSPARENT);
+        let hover_bg = ui.visuals().widgets.hovered.bg_fill;
+        let bg = if hover_t > 0.005 {
+            if base_bg == Color32::TRANSPARENT {
+                theme::with_alpha(hover_bg, (hover_t * 215.0).round() as u8)
             } else {
-                bg
+                theme::lerp_rgba(base_bg, hover_bg, hover_t)
             }
-        } else if hovered {
-            theme::BORDER_SUBTLE
         } else {
-            Color32::TRANSPARENT
+            base_bg
         };
 
         if bg != Color32::TRANSPARENT {
@@ -510,8 +657,15 @@ pub fn icon_button(
                 .rect_filled(rect, CornerRadius::same((button_size * 0.5) as u8), bg);
         }
 
-        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
-        let fg = if hovered { hover_color } else { color };
+        let scale = 1.0 + hover_t * 0.07;
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size * scale));
+        let fg = if !enabled {
+            theme::with_alpha(color, 155)
+        } else if hover_t > 0.005 {
+            theme::lerp_rgba(color, hover_color, hover_t)
+        } else {
+            color
+        };
         paint_icon(ui.painter(), icon_rect, icon, fg);
     }
 
@@ -522,37 +676,44 @@ pub fn icon_button(
     }
 }
 
-/// Circular primary Play/Pause transport button with optional buffering ring.
-pub fn play_circle_button(ui: &mut Ui, playing: bool, buffering: bool, diameter: f32) -> Response {
+/// Circular primary Play/Pause transport button tinted by `AlbumPalette` with tactile hover halo & WCAG icon.
+pub fn play_circle_button(
+    ui: &mut Ui,
+    palette: &AlbumPalette,
+    playing: bool,
+    buffering: bool,
+    diameter: f32,
+) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let hovered = response.hovered();
-        let fill = if hovered {
-            theme::ACCENT_HOVER
-        } else {
-            theme::ACCENT
-        };
+        let hover_t = ui.ctx().animate_bool_with_time(response.id, hovered, 0.13);
+        let fill = theme::blend_rgb(palette.primary, palette.primary_hover, hover_t);
+        let r = diameter * 0.5 * (1.0 + hover_t * 0.045);
 
-        // Subtle outer glow
+        // Luminous dynamic accent outer halo
         painter.circle_filled(
             rect.center(),
-            diameter * 0.5 + if hovered { 2.5 } else { 1.5 },
-            Color32::from_rgba_unmultiplied(0xFF, 0x3B, 0x5C, if hovered { 55 } else { 30 }),
+            r + 2.0 + hover_t * 3.0,
+            palette.primary_alpha((32.0 + hover_t * 48.0).round() as u8),
         );
-        painter.circle_filled(rect.center(), diameter * 0.5, fill);
+        painter.circle_filled(rect.center(), r, fill);
 
         if buffering {
             let t = ui.input(|i| i.time) as f32;
-            let r = diameter * 0.5 + 3.0;
+            let ring_r = r + 3.0;
             let mut arc = Vec::with_capacity(14);
             for i in 0..=12 {
                 let a = t * 5.0 + (i as f32 / 12.0) * 1.9;
-                arc.push(pos2(rect.center().x + a.cos() * r, rect.center().y + a.sin() * r));
+                arc.push(pos2(
+                    rect.center().x + a.cos() * ring_r,
+                    rect.center().y + a.sin() * ring_r,
+                ));
             }
-            painter.add(Shape::line(arc, Stroke::new(2.0_f32, Color32::WHITE)));
+            painter.add(Shape::line(arc, Stroke::new(2.0_f32, palette.on_primary)));
         }
 
         let icon = if playing { Icon::Pause } else { Icon::Play };
@@ -561,7 +722,7 @@ pub fn play_circle_button(ui: &mut Ui, playing: bool, buffering: bool, diameter:
             pos2(rect.center().x + offset_x, rect.center().y),
             Vec2::splat(diameter * 0.48),
         );
-        paint_icon(painter, icon_rect, icon, Color32::WHITE);
+        paint_icon(painter, icon_rect, icon, palette.on_primary);
     }
 
     response.on_hover_text(if playing { "Pause (Space)" } else { "Play (Space)" })
@@ -597,4 +758,31 @@ pub fn paint_art_placeholder(
     let icon_size = (rect.width().min(rect.height()) * 0.36).clamp(14.0, 44.0);
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
     paint_icon(painter, icon_rect, Icon::MusicNote, theme::TEXT_MUTED);
+}
+
+/// Circular artist avatar placeholder with dynamic palette tint.
+pub fn paint_artist_placeholder(
+    painter: &Painter,
+    rect: Rect,
+    palette: &AlbumPalette,
+    seed: &str,
+) {
+    let hash = seed
+        .bytes()
+        .fold(2166136261u32, |acc, b| acc.wrapping_mul(16777619) ^ b as u32);
+    let bg = if hash % 2 == 0 {
+        theme::blend_rgb(palette.bg_surface, palette.primary, 0.20)
+    } else {
+        theme::blend_rgb(palette.bg_surface, palette.secondary, 0.20)
+    };
+    let r = rect.width().min(rect.height()) * 0.5;
+    painter.circle(
+        rect.center(),
+        r,
+        bg,
+        Stroke::new(1.0_f32, palette.border_strong),
+    );
+    let icon_size = (r * 0.82).clamp(14.0, 44.0);
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
+    paint_icon(painter, icon_rect, Icon::Artist, theme::TEXT_SECONDARY);
 }

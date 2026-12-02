@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use tracing::warn;
 use ytm_core::{
-    AccountInfo, AudioStreamInfo, HomeFeed, LikeStatus, Lyrics, NextQueue, PlaylistDetail,
-    PlaylistSummary, SearchFilter, SearchResults, StreamResolver, Track, YtmError,
+    AccountInfo, ArtistDetail, AudioStreamInfo, HomeFeed, LikeStatus, Lyrics, NextQueue,
+    PlaylistDetail, PlaylistSummary, SearchFilter, SearchResults, StreamResolver, Track, YtmError,
 };
 
 use crate::client::InnerClient;
@@ -115,6 +115,17 @@ impl YtmClient {
         continuation: Option<&str>,
     ) -> Result<PlaylistDetail, YtmError> {
         browse::get_playlist(&self.inner, browse_id, continuation).await
+    }
+
+    pub async fn get_artist(&self, browse_id: &str) -> Result<ArtistDetail, YtmError> {
+        browse::get_artist(&self.inner, browse_id).await
+    }
+
+    pub async fn resolve_artist_browse_id(
+        &self,
+        artist_name: &str,
+    ) -> Result<Option<String>, YtmError> {
+        search::resolve_artist_browse_id(&self.inner, artist_name).await
     }
 
     pub async fn search(

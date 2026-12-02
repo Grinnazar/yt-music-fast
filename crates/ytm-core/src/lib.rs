@@ -13,12 +13,46 @@ pub enum LikeStatus {
     Indifferent,
 }
 
+/// Clickable reference to a YouTube Music artist (with optional `UC...` channel browse ID).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ArtistRef {
+    pub name: String,
+    pub browse_id: Option<String>,
+}
+
+/// Summary card for an artist in search results or related-artists shelves.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ArtistSummary {
+    pub browse_id: String,
+    pub name: String,
+    pub subtitle: String,
+    pub thumbnail_url: Option<String>,
+}
+
+/// Full Artist page payload (`UC...` browse endpoint).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ArtistDetail {
+    pub browse_id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub subscribers: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub banner_url: Option<String>,
+    pub top_songs: Vec<Track>,
+    pub top_songs_browse_id: Option<String>,
+    pub albums: Vec<PlaylistSummary>,
+    pub singles: Vec<PlaylistSummary>,
+    pub related_artists: Vec<ArtistSummary>,
+}
+
 /// Core metadata for a playable YouTube Music track.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Track {
     pub video_id: String,
     pub title: String,
     pub artists: Vec<String>,
+    #[serde(default)]
+    pub artist_refs: Vec<ArtistRef>,
     pub album: Option<String>,
     pub duration_secs: Option<u64>,
     pub thumbnail_url: Option<String>,
@@ -34,6 +68,21 @@ impl Track {
             "Unknown Artist".to_string()
         } else {
             self.artists.join(", ")
+        }
+    }
+
+    /// Returns clickable artist references when available, falling back to plain artist names.
+    pub fn artist_links(&self) -> Vec<ArtistRef> {
+        if !self.artist_refs.is_empty() {
+            self.artist_refs.clone()
+        } else {
+            self.artists
+                .iter()
+                .map(|name| ArtistRef {
+                    name: name.clone(),
+                    browse_id: None,
+                })
+                .collect()
         }
     }
 
@@ -54,6 +103,8 @@ pub struct PlaylistSummary {
     pub subtitle: String,
     pub track_count: Option<String>,
     pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub artist_refs: Vec<ArtistRef>,
 }
 
 /// Full playlist / album / liked-songs page payload.
@@ -104,8 +155,12 @@ pub enum SearchFilter {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SearchResults {
     pub top_result: Option<HomeItem>,
+    #[serde(default)]
+    pub top_artist: Option<ArtistSummary>,
     pub tracks: Vec<Track>,
     pub playlists: Vec<PlaylistSummary>,
+    #[serde(default)]
+    pub artists: Vec<ArtistSummary>,
 }
 
 /// Signed-in Google / YouTube Music account profile summary.
@@ -386,5 +441,36 @@ mod tests {
         assert_eq!(lyrics.active_line_index(2999), Some(0));
         assert_eq!(lyrics.active_line_index(3000), Some(1));
         assert_eq!(lyrics.active_line_index(9999), Some(1));
+    }
+
+    #[test]
+    fn track_artist_links_uses_refs_or_falls_back_to_names() {
+        let with_refs = Track {
+            artists: vec!["Daft Punk".into(), "Pharrell Williams".into()],
+            artist_refs: vec![
+                ArtistRef {
+                    name: "Daft Punk".into(),
+                    browse_id: Some("UCRr1xG_2WIDs18a6cIiCxeA".into()),
+                },
+                ArtistRef {
+                    name: "Pharrell Williams".into(),
+                    browse_id: None,
+                },
+            ],
+            ..Track::default()
+        };
+        assert_eq!(with_refs.artist_links(), with_refs.artist_refs);
+
+        let fallback = Track {
+            artists: vec!["Solo Artist".into()],
+            ..Track::default()
+        };
+        assert_eq!(
+            fallback.artist_links(),
+            vec![ArtistRef {
+                name: "Solo Artist".into(),
+                browse_id: None,
+            }]
+        );
     }
 }

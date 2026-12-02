@@ -20,7 +20,7 @@ use ytm_api::YtmClient;
 use ytm_core::StreamResolver;
 
 use crate::app::{CliOptions, YtMusicApp};
-use crate::demo::DemoView;
+use crate::demo::{DemoCover, DemoView};
 
 enum ParseOutcome {
     Run(CliOptions),
@@ -53,17 +53,34 @@ where
                 .ok_or_else(|| "missing view name after --demo-view".to_owned())?;
             let view = DemoView::parse(&val).ok_or_else(|| {
                 format!(
-                    "unknown --demo-view '{val}'; expected home, liked, playlists, karaoke, or auth"
+                    "unknown --demo-view '{val}'; expected home, liked, playlists, search, karaoke, artist, or auth"
                 )
             })?;
             opts.demo_view = Some(view);
         } else if let Some(val) = arg.strip_prefix("--demo-view=") {
             let view = DemoView::parse(val).ok_or_else(|| {
                 format!(
-                    "unknown --demo-view '{val}'; expected home, liked, playlists, karaoke, or auth"
+                    "unknown --demo-view '{val}'; expected home, liked, playlists, search, karaoke, artist, or auth"
                 )
             })?;
             opts.demo_view = Some(view);
+        } else if arg == "--demo-cover" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing cover palette name after --demo-cover".to_owned())?;
+            let cover = DemoCover::parse(&val).ok_or_else(|| {
+                format!(
+                    "unknown --demo-cover '{val}'; expected indigo, emerald, amber, crimson, magenta, cyan, or violet"
+                )
+            })?;
+            opts.demo_cover = Some(cover);
+        } else if let Some(val) = arg.strip_prefix("--demo-cover=") {
+            let cover = DemoCover::parse(val).ok_or_else(|| {
+                format!(
+                    "unknown --demo-cover '{val}'; expected indigo, emerald, amber, crimson, magenta, cyan, or violet"
+                )
+            })?;
+            opts.demo_cover = Some(cover);
         } else {
             return Err(format!("unknown argument '{arg}' (use --help for usage)"));
         }
@@ -78,9 +95,12 @@ fn print_usage() {
          USAGE:\n\
          \tyt-music-fast [OPTIONS]\n\n\
          OPTIONS:\n\
-         \t--screenshot <path>                            Render, save PNG screenshot, and exit\n\
-         \t--demo-view <home|liked|playlists|karaoke|auth> Seed deterministic demo data for UI preview\n\
-         \t-h, --help                                     Print this help message"
+         \t--screenshot <path>                                        Render, save PNG screenshot, and exit\n\
+         \t--demo-view <home|liked|playlists|search|karaoke|artist|auth>\n\
+         \t                                                           Seed deterministic demo data for UI preview\n\
+         \t--demo-cover <indigo|emerald|amber|crimson|magenta|cyan|violet>\n\
+         \t                                                           Override active demo album cover color\n\
+         \t-h, --help                                                 Print this help message"
     );
 }
 
@@ -109,15 +129,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     let rt_handle = rt.handle().clone();
 
+    let is_ephemeral = cli.screenshot.is_some() || cli.demo_view.is_some();
+
     let viewport = egui::ViewportBuilder::default()
         .with_title("YT Music Fast")
-        .with_inner_size([1280.0, 800.0])
+        .with_inner_size([1280.0, 760.0])
         .with_min_inner_size([960.0, 620.0])
         .with_icon(theme::generate_app_icon());
 
     let native_options = eframe::NativeOptions {
         viewport,
-        persist_window: cli.screenshot.is_none(),
+        persist_window: !is_ephemeral,
         ..Default::default()
     };
 
@@ -154,20 +176,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_cli_screenshot_and_demo_view() {
+    fn parses_cli_screenshot_demo_view_and_cover() {
         let out = parse_cli_args([
             "yt-music-fast".into(),
             "--screenshot".into(),
             "/tmp/out.png".into(),
             "--demo-view".into(),
-            "karaoke".into(),
+            "artist".into(),
+            "--demo-cover".into(),
+            "emerald".into(),
         ])
         .expect("parse args");
 
         match out {
             ParseOutcome::Run(opts) => {
                 assert_eq!(opts.screenshot, Some(PathBuf::from("/tmp/out.png")));
-                assert_eq!(opts.demo_view, Some(DemoView::Karaoke));
+                assert_eq!(opts.demo_view, Some(DemoView::Artist));
+                assert_eq!(opts.demo_cover, Some(DemoCover::Emerald));
             }
             ParseOutcome::Help => panic!("unexpected help"),
         }
@@ -177,18 +202,25 @@ mod tests {
     fn parses_equals_syntax_and_rejects_invalid_demo_view() {
         let out = parse_cli_args([
             "yt-music-fast".into(),
-            "--demo-view=auth".into(),
+            "--demo-view=search".into(),
+            "--demo-cover=amber".into(),
             "--screenshot=/tmp/a.png".into(),
         ])
         .expect("parse = syntax");
         match out {
             ParseOutcome::Run(opts) => {
-                assert_eq!(opts.demo_view, Some(DemoView::Auth));
+                assert_eq!(opts.demo_view, Some(DemoView::Search));
+                assert_eq!(opts.demo_cover, Some(DemoCover::Amber));
                 assert_eq!(opts.screenshot, Some(PathBuf::from("/tmp/a.png")));
             }
             ParseOutcome::Help => panic!("unexpected help"),
         }
 
-        assert!(parse_cli_args(["yt-music-fast".into(), "--demo-view".into(), "bogus".into()]).is_err());
+        assert!(
+            parse_cli_args(["yt-music-fast".into(), "--demo-view".into(), "bogus".into()]).is_err()
+        );
+        assert!(
+            parse_cli_args(["yt-music-fast".into(), "--demo-cover".into(), "neon".into()]).is_err()
+        );
     }
 }

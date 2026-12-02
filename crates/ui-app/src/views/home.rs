@@ -6,28 +6,44 @@ use crate::icons::{self, Icon};
 use crate::theme;
 use crate::views;
 
-/// Discover view with Home / Explore pill switcher, Refresh button, and responsive card shelves.
+/// Discover view with browser-style nav buttons, Home / Explore switcher, Refresh, and interactive shelves.
 pub fn render(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction>) {
+    let palette = app.palette();
+
     Frame::new()
-        .inner_margin(Margin::symmetric(28, 22))
+        .inner_margin(Margin::symmetric(28, 20))
         .show(ui, |ui| {
-            // Top bar: title + Home/Explore pill switcher + Refresh button
+            // Top bar: Back/Forward + title + Home/Explore pill switcher + Refresh button
             ui.horizontal(|ui| {
+                views::render_nav_history_buttons(app, ui, actions);
+                ui.add_space(10.0);
+
                 ui.label(
                     RichText::new("Discover")
-                        .size(26.0)
+                        .size(25.0)
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
 
-                ui.add_space(16.0);
+                ui.add_space(14.0);
 
-                if theme::pill_button(ui, "Home", app.discover_mode == DiscoverMode::Home).clicked()
+                if theme::pill_button(
+                    ui,
+                    &palette,
+                    "Home",
+                    app.discover_mode == DiscoverMode::Home,
+                )
+                .clicked()
                 {
                     actions.push(UiAction::SwitchDiscover(DiscoverMode::Home));
                 }
-                if theme::pill_button(ui, "Explore", app.discover_mode == DiscoverMode::Explore)
-                    .clicked()
+                if theme::pill_button(
+                    ui,
+                    &palette,
+                    "Explore",
+                    app.discover_mode == DiscoverMode::Explore,
+                )
+                .clicked()
                 {
                     actions.push(UiAction::SwitchDiscover(DiscoverMode::Explore));
                 }
@@ -39,8 +55,8 @@ pub fn render(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction>) {
                         32.0,
                         16.0,
                         theme::TEXT_SECONDARY,
-                        theme::TEXT_PRIMARY,
-                        Some(theme::BG_SURFACE),
+                        palette.primary_hover,
+                        Some(palette.bg_surface),
                         "Refresh feed",
                     )
                     .clicked()
@@ -70,9 +86,12 @@ pub fn render(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction>) {
             };
 
             if let Some(err) = error {
-                views::render_error_banner(ui, &format!("Couldn't load feed: {err}"), || {
-                    actions.push(UiAction::RefreshDiscover);
-                });
+                views::render_error_banner(
+                    ui,
+                    &palette,
+                    &format!("Couldn't load feed: {err}"),
+                    || actions.push(UiAction::RefreshDiscover),
+                );
                 ui.add_space(12.0);
             }
 
@@ -144,8 +163,13 @@ pub fn render(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction>) {
                         ui.vertical_centered(|ui| {
                             if loading_more {
                                 ui.spinner();
-                            } else if theme::pill_button(ui, "Load more recommendations", false)
-                                .clicked()
+                            } else if theme::pill_button(
+                                ui,
+                                &palette,
+                                "Load more recommendations",
+                                false,
+                            )
+                            .clicked()
                             {
                                 actions.push(UiAction::LoadMoreDiscover);
                             }

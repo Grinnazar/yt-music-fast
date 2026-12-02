@@ -26,6 +26,7 @@ pub const PREV_RESTART_THRESHOLD_MS: u64 = 3_000;
 const PLAYING_TICK_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Result of pressing `Prev` against the queue state machine.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PrevAction {
     RestartCurrent,
@@ -1170,6 +1171,7 @@ mod tests {
             video_id: id.to_string(),
             title: format!("Title {id}"),
             artists: vec![format!("Artist {id}")],
+            artist_refs: Vec::new(),
             album: Some("Test Album".to_string()),
             duration_secs: Some(180),
             thumbnail_url: None,

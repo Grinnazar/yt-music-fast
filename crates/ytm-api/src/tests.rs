@@ -1,6 +1,9 @@
 use serde_json::json;
 use sha1::{Digest, Sha1};
-use ytm_core::{HomeItem, LikeStatus, Lyrics, LyricsSource, SearchFilter, SessionData, Track, YtmError};
+use ytm_core::{
+    ArtistRef, ArtistSummary, HomeItem, LikeStatus, Lyrics, LyricsSource, SearchFilter,
+    SearchResults, SessionData, Track, YtmError,
+};
 
 use crate::actions::parse_account_menu_response;
 use crate::auth::{
@@ -8,8 +11,9 @@ use crate::auth::{
     load_session_from_path, parse_auth_input, save_session_to_path, YTM_ORIGIN,
 };
 use crate::browse::{
-    best_thumbnail, parse_duration_str, parse_home_feed_response,
-    parse_library_playlists_response, parse_playlist_detail_response,
+    best_thumbnail, parse_artist_detail_response, parse_duration_str, parse_home_feed_response,
+    parse_library_playlists_response, parse_metadata_runs_with_refs,
+    parse_playlist_detail_response,
 };
 use crate::client::PlayerClientProfile;
 use crate::lyrics::{
@@ -17,7 +21,7 @@ use crate::lyrics::{
     parse_ytm_timed_lyrics_response,
 };
 use crate::player::{parse_next_queue_response, select_best_audio_stream};
-use crate::search::{filter_params, parse_search_response};
+use crate::search::{filter_params, parse_search_response, pick_best_artist_browse_id};
 use crate::YtmClient;
 
 // ---------------------------------------------------------------------------
@@ -868,6 +872,765 @@ async fn guest_mode_enforces_auth_required_on_private_endpoints() {
 }
 
 // ---------------------------------------------------------------------------
+// Artist reference extraction, artist search, and ArtistDetail parsing tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn extracts_artist_refs_preserving_order_and_unlinked_co_artists() {
+    // Co-artists in one bullet segment: linked artist, unlinked guest, and untyped UC... link,
+    // followed by an album segment and duration segment.
+    let runs = json!([
+        { "text": "Song" },
+        { "text": " • " },
+        {
+            "text": "Daft Punk",
+            "navigationEndpoint": {
+                "browseEndpoint": {
+                    "browseId": "UCRr1xG_2WIDs18a6cIiCxeA",
+                    "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" }
+                    }
+                }
+            }
+        },
+        { "text": ", " },
+        { "text": "Unlinked Guest" },
+        { "text": " & " },
+        {
+            "text": "Nile Rodgers",
+            "navigationEndpoint": {
+                "browseEndpoint": { "browseId": "UCThde8ccpEr6sP8dIHZ-ceQ" }
+            }
+        },
+        { "text": " • " },
+        {
+            "text": "Random Access Memories",
+            "navigationEndpoint": {
+                "browseEndpoint": {
+                    "browseId": "MPREb_K8qWMWVqXGi",
+                    "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                    }
+                }
+            }
+        },
+        { "text": " • " },
+        { "text": "6:10" }
+    ]);
+
+    let meta = parse_metadata_runs_with_refs(runs.as_array().unwrap());
+    assert_eq!(
+        meta.artists,
+        vec!["Daft Punk", "Unlinked Guest", "Nile Rodgers"]
+    );
+    assert_eq!(
+        meta.artist_refs,
+        vec![
+            ArtistRef {
+                name: "Daft Punk".into(),
+                browse_id: Some("UCRr1xG_2WIDs18a6cIiCxeA".into()),
+            },
+            ArtistRef {
+                name: "Unlinked Guest".into(),
+                browse_id: None,
+            },
+            ArtistRef {
+                name: "Nile Rodgers".into(),
+                browse_id: Some("UCThde8ccpEr6sP8dIHZ-ceQ".into()),
+            },
+        ]
+    );
+    assert_eq!(meta.album.as_deref(), Some("Random Access Memories"));
+    assert_eq!(meta.duration_secs, Some(370));
+
+    // Also verify Up-Next `longBylineText` extracts artist_refs.
+    let next_payload = json!({
+        "contents": {
+            "singleColumnMusicWatchNextResultsRenderer": {
+                "tabbedRenderer": {
+                    "watchNextTabbedResultsRenderer": {
+                        "tabs": [{
+                            "tabRenderer": {
+                                "title": "Up next",
+                                "content": {
+                                    "musicQueueRenderer": {
+                                        "content": {
+                                            "playlistPanelRenderer": {
+                                                "contents": [{
+                                                    "playlistPanelVideoRenderer": {
+                                                        "videoId": "vid_next_1",
+                                                        "title": { "runs": [{ "text": "Get Lucky" }] },
+                                                        "longBylineText": { "runs": runs },
+                                                        "lengthText": { "runs": [{ "text": "6:10" }] }
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                }
+            }
+        }
+    });
+    let next = parse_next_queue_response(&next_payload, "RDAMVMvid_next_1");
+    assert_eq!(next.tracks.len(), 1);
+    assert_eq!(next.tracks[0].artist_refs, meta.artist_refs);
+
+    // Also verify album page header backfills clickable artist_refs onto tracks omitting artist col.
+    let album_payload = json!({
+        "header": {
+            "musicDetailHeaderRenderer": {
+                "title": { "runs": [{ "text": "Discovery" }] },
+                "subtitle": {
+                    "runs": [
+                        { "text": "Album" },
+                        { "text": " • " },
+                        {
+                            "text": "Daft Punk",
+                            "navigationEndpoint": {
+                                "browseEndpoint": {
+                                    "browseId": "UCRr1xG_2WIDs18a6cIiCxeA",
+                                    "browseEndpointContextSupportedConfigs": {
+                                        "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" }
+                                    }
+                                }
+                            }
+                        },
+                        { "text": " • " },
+                        { "text": "2001" }
+                    ]
+                }
+            }
+        },
+        "contents": {
+            "singleColumnBrowseResultsRenderer": {
+                "tabs": [{
+                    "tabRenderer": {
+                        "content": {
+                            "sectionListRenderer": {
+                                "contents": [{
+                                    "musicShelfRenderer": {
+                                        "contents": [{
+                                            "musicResponsiveListItemRenderer": {
+                                                "playlistItemData": { "videoId": "one_more_time" },
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "One More Time" }] } } }
+                                                ]
+                                            }
+                                        }]
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }]
+            }
+        }
+    });
+    let album = parse_playlist_detail_response("MPREb_discovery", &album_payload, false);
+    assert_eq!(album.tracks.len(), 1);
+    assert_eq!(
+        album.tracks[0].artist_refs,
+        vec![ArtistRef {
+            name: "Daft Punk".into(),
+            browse_id: Some("UCRr1xG_2WIDs18a6cIiCxeA".into()),
+        }]
+    );
+}
+
+#[test]
+fn parses_search_artists_from_card_shelf_and_list_shelves() {
+    let payload = json!({
+        "contents": {
+            "tabbedSearchResultsRenderer": {
+                "tabs": [{
+                    "tabRenderer": {
+                        "content": {
+                            "sectionListRenderer": {
+                                "contents": [
+                                    {
+                                        "musicCardShelfRenderer": {
+                                            "title": {
+                                                "runs": [{
+                                                    "text": "Daft Punk",
+                                                    "navigationEndpoint": {
+                                                        "browseEndpoint": {
+                                                            "browseId": "UCRr1xG_2WIDs18a6cIiCxeA",
+                                                            "browseEndpointContextSupportedConfigs": {
+                                                                "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" }
+                                                            }
+                                                        }
+                                                    }
+                                                }]
+                                            },
+                                            "subtitle": {
+                                                "runs": [
+                                                    { "text": "Artist" },
+                                                    { "text": " • " },
+                                                    { "text": "66.3M monthly audience" }
+                                                ]
+                                            },
+                                            "thumbnail": {
+                                                "musicThumbnailRenderer": {
+                                                    "thumbnail": {
+                                                        "thumbnails": [{ "url": "https://img/daft_card", "width": 226, "height": 226 }]
+                                                    }
+                                                }
+                                            },
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "playlistItemData": { "videoId": "khnokW3Mw24" },
+                                                    "flexColumns": [
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Instant Crush" }] } } },
+                                                        {
+                                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                                "text": {
+                                                                    "runs": [{
+                                                                        "text": "Daft Punk",
+                                                                        "navigationEndpoint": {
+                                                                            "browseEndpoint": {
+                                                                                "browseId": "UCRr1xG_2WIDs18a6cIiCxeA",
+                                                                                "browseEndpointContextSupportedConfigs": {
+                                                                                    "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }]
+                                                                }
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }]
+                                        }
+                                    },
+                                    {
+                                        "musicShelfRenderer": {
+                                            "title": { "runs": [{ "text": "Artists" }] },
+                                            "contents": [
+                                                {
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": {
+                                                                "browseId": "UC3V5kzHK2r4rbbXlf4OpFmw",
+                                                                "browseEndpointContextSupportedConfigs": {
+                                                                    "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" }
+                                                                }
+                                                            }
+                                                        },
+                                                        "thumbnail": {
+                                                            "musicThumbnailRenderer": {
+                                                                "thumbnail": {
+                                                                    "thumbnails": [{ "url": "https://img/kavinsky", "width": 120, "height": 120 }]
+                                                                }
+                                                            }
+                                                        },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Kavinsky" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist • 12M monthly audience" }] } } }
+                                                        ]
+                                                    }
+                                                },
+                                                {
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": { "browseId": "UC_untyped_artist" }
+                                                        },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Justice" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist" }] } } }
+                                                        ]
+                                                    }
+                                                },
+                                                {
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": {
+                                                                "browseId": "UC_user_profile_skip",
+                                                                "browseEndpointContextSupportedConfigs": {
+                                                                    "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_USER_CHANNEL" }
+                                                                }
+                                                            }
+                                                        },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Random Profile" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Profile" }] } } }
+                                                        ]
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }]
+            }
+        }
+    });
+
+    let res = parse_search_response(&payload);
+    assert!(
+        res.top_result.is_none(),
+        "artist card shelf must populate top_artist, not top_result"
+    );
+    let top_artist = res.top_artist.as_ref().expect("top_artist");
+    assert_eq!(top_artist.browse_id, "UCRr1xG_2WIDs18a6cIiCxeA");
+    assert_eq!(top_artist.name, "Daft Punk");
+    assert_eq!(top_artist.subtitle, "Artist • 66.3M monthly audience");
+    assert_eq!(
+        top_artist.thumbnail_url.as_deref(),
+        Some("https://img/daft_card")
+    );
+
+    assert_eq!(res.tracks.len(), 1);
+    assert_eq!(res.tracks[0].video_id, "khnokW3Mw24");
+    assert_eq!(
+        res.tracks[0].artist_refs[0].browse_id.as_deref(),
+        Some("UCRr1xG_2WIDs18a6cIiCxeA")
+    );
+
+    assert_eq!(res.artists.len(), 2);
+    assert_eq!(res.artists[0].name, "Kavinsky");
+    assert_eq!(res.artists[0].browse_id, "UC3V5kzHK2r4rbbXlf4OpFmw");
+    assert_eq!(res.artists[1].name, "Justice");
+    assert_eq!(res.artists[1].browse_id, "UC_untyped_artist");
+    assert!(
+        res.playlists.is_empty(),
+        "user profile channel must not leak into playlists"
+    );
+
+    // Best-match resolution logic
+    assert_eq!(
+        pick_best_artist_browse_id(&res, "daft punk").as_deref(),
+        Some("UCRr1xG_2WIDs18a6cIiCxeA")
+    );
+    assert_eq!(
+        pick_best_artist_browse_id(&res, "kavinsky").as_deref(),
+        Some("UC3V5kzHK2r4rbbXlf4OpFmw")
+    );
+    let list_only = SearchResults {
+        artists: vec![
+            ArtistSummary {
+                browse_id: "UC_first".into(),
+                name: "Other".into(),
+                ..ArtistSummary::default()
+            },
+            ArtistSummary {
+                browse_id: "UC_exact".into(),
+                name: "Target Artist".into(),
+                ..ArtistSummary::default()
+            },
+        ],
+        ..SearchResults::default()
+    };
+    assert_eq!(
+        pick_best_artist_browse_id(&list_only, "target artist").as_deref(),
+        Some("UC_exact")
+    );
+    assert_eq!(
+        pick_best_artist_browse_id(&list_only, "non matching").as_deref(),
+        Some("UC_first")
+    );
+}
+
+#[test]
+fn parses_artist_detail_immersive_and_visual_headers() {
+    let top_songs_section = json!({
+        "musicShelfRenderer": {
+            "title": { "runs": [{ "text": "Top songs" }] },
+            "bottomEndpoint": {
+                "browseEndpoint": { "browseId": "VLOLAK5uy_top_songs" }
+            },
+            "contents": [
+                {
+                    "musicResponsiveListItemRenderer": {
+                        "playlistItemData": { "videoId": "song_with_coartist" },
+                        "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Instant Crush" }] } } },
+                            {
+                                "musicResponsiveListItemFlexColumnRenderer": {
+                                    "text": {
+                                        "runs": [
+                                            {
+                                                "text": "Daft Punk",
+                                                "navigationEndpoint": {
+                                                    "browseEndpoint": {
+                                                        "browseId": "UCRr1xG_2WIDs18a6cIiCxeA",
+                                                        "browseEndpointContextSupportedConfigs": {
+                                                            "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            { "text": " & " },
+                                            {
+                                                "text": "Julian Casablancas",
+                                                "navigationEndpoint": {
+                                                    "browseEndpoint": {
+                                                        "browseId": "UCWhpbdGLnR8XtXLr0yl2nYA",
+                                                        "browseEndpointContextSupportedConfigs": {
+                                                            "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "1.2B plays" }] } } },
+                            {
+                                "musicResponsiveListItemFlexColumnRenderer": {
+                                    "text": {
+                                        "runs": [{
+                                            "text": "Random Access Memories",
+                                            "navigationEndpoint": {
+                                                "browseEndpoint": {
+                                                    "browseId": "MPREb_ram",
+                                                    "browseEndpointContextSupportedConfigs": {
+                                                        "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                                                    }
+                                                }
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                },
+                {
+                    "musicResponsiveListItemRenderer": {
+                        "playlistItemData": { "videoId": "song_missing_artist" },
+                        "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Aerodynamic" }] } } }
+                        ]
+                    }
+                }
+            ]
+        }
+    });
+
+    let albums_section = json!({
+        "musicCarouselShelfRenderer": {
+            "header": {
+                "musicCarouselShelfBasicHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Albums" }] }
+                }
+            },
+            "contents": [{
+                "musicTwoRowItemRenderer": {
+                    "title": { "runs": [{ "text": "Random Access Memories" }] },
+                    "subtitle": { "runs": [{ "text": "2013" }] },
+                    "thumbnailRenderer": {
+                        "musicThumbnailRenderer": {
+                            "thumbnail": { "thumbnails": [{ "url": "https://img/ram", "width": 544, "height": 544 }] }
+                        }
+                    },
+                    "navigationEndpoint": {
+                        "browseEndpoint": {
+                            "browseId": "MPREb_ram",
+                            "browseEndpointContextSupportedConfigs": {
+                                "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                            }
+                        }
+                    }
+                }
+            }]
+        }
+    });
+
+    let singles_section = json!({
+        "musicCarouselShelfRenderer": {
+            "header": {
+                "musicCarouselShelfBasicHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Singles & EPs" }] }
+                }
+            },
+            "contents": [{
+                "musicTwoRowItemRenderer": {
+                    "title": { "runs": [{ "text": "Get Lucky (Radio Edit)" }] },
+                    "subtitle": { "runs": [{ "text": "Single • 2013" }] },
+                    "navigationEndpoint": {
+                        "browseEndpoint": {
+                            "browseId": "MPREb_single1",
+                            "browseEndpointContextSupportedConfigs": {
+                                "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                            }
+                        }
+                    }
+                }
+            }]
+        }
+    });
+
+    let videos_section = json!({
+        "musicCarouselShelfRenderer": {
+            "header": {
+                "musicCarouselShelfBasicHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Videos" }] }
+                }
+            },
+            "contents": [{
+                "musicTwoRowItemRenderer": {
+                    "title": { "runs": [{ "text": "Around the World (Video)" }] },
+                    "subtitle": { "runs": [{ "text": "Daft Punk • 200M views" }] },
+                    "navigationEndpoint": { "watchEndpoint": { "videoId": "vid_ignore" } }
+                }
+            }]
+        }
+    });
+
+    let featured_section = json!({
+        "musicCarouselShelfRenderer": {
+            "header": {
+                "musicCarouselShelfBasicHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Featured on" }] }
+                }
+            },
+            "contents": [{
+                "musicTwoRowItemRenderer": {
+                    "title": { "runs": [{ "text": "Presenting Daft Punk" }] },
+                    "subtitle": { "runs": [{ "text": "Playlist • YouTube Music" }] },
+                    "navigationEndpoint": {
+                        "browseEndpoint": {
+                            "browseId": "VLRDCLAK_presenting",
+                            "browseEndpointContextSupportedConfigs": {
+                                "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_PLAYLIST" }
+                            }
+                        }
+                    }
+                }
+            }]
+        }
+    });
+
+    let related_section = json!({
+        "musicCarouselShelfRenderer": {
+            "header": {
+                "musicCarouselShelfBasicHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Fans might also like" }] }
+                }
+            },
+            "contents": [
+                {
+                    "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Mr. Oizo" }] },
+                        "subtitle": { "runs": [{ "text": "28.3K subscribers" }] },
+                        "thumbnailRenderer": {
+                            "musicThumbnailRenderer": {
+                                "thumbnail": { "thumbnails": [{ "url": "https://img/oizo", "width": 226, "height": 226 }] }
+                            }
+                        },
+                        "navigationEndpoint": {
+                            "browseEndpoint": {
+                                "browseId": "UCkjEqPY4fcDZFYER-rF8kmA",
+                                "browseEndpointContextSupportedConfigs": {
+                                    "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" }
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Daft Punk" }] },
+                        "subtitle": { "runs": [{ "text": "7.23M subscribers" }] },
+                        "navigationEndpoint": {
+                            "browseEndpoint": {
+                                "browseId": "UCRr1xG_2WIDs18a6cIiCxeA",
+                                "browseEndpointContextSupportedConfigs": {
+                                    "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" }
+                                }
+                            }
+                        }
+                    }
+                }
+            ]
+        }
+    });
+
+    let immersive_payload = json!({
+        "header": {
+            "musicImmersiveHeaderRenderer": {
+                "title": { "runs": [{ "text": "Daft Punk" }] },
+                "description": { "runs": [{ "text": "French electronic music duo." }] },
+                "subscriptionButton": {
+                    "subscribeButtonRenderer": {
+                        "subscriberCountText": { "runs": [{ "text": "7.23M" }] }
+                    }
+                },
+                "thumbnail": {
+                    "musicThumbnailRenderer": {
+                        "thumbnail": {
+                            "thumbnails": [
+                                { "url": "https://img/banner_small", "width": 540, "height": 225 },
+                                { "url": "https://img/banner_large", "width": 1080, "height": 450 }
+                            ]
+                        }
+                    }
+                }
+            }
+        },
+        "microformat": {
+            "microformatDataRenderer": {
+                "thumbnail": {
+                    "thumbnails": [
+                        { "url": "https://img/avatar_544", "width": 544, "height": 544 }
+                    ]
+                }
+            }
+        },
+        "contents": {
+            "singleColumnBrowseResultsRenderer": {
+                "tabs": [{
+                    "tabRenderer": {
+                        "content": {
+                            "sectionListRenderer": {
+                                "contents": [
+                                    top_songs_section,
+                                    albums_section,
+                                    singles_section,
+                                    videos_section,
+                                    featured_section,
+                                    related_section
+                                ]
+                            }
+                        }
+                    }
+                }]
+            }
+        }
+    });
+
+    let artist = parse_artist_detail_response("UCRr1xG_2WIDs18a6cIiCxeA", &immersive_payload);
+    assert_eq!(artist.browse_id, "UCRr1xG_2WIDs18a6cIiCxeA");
+    assert_eq!(artist.name, "Daft Punk");
+    assert_eq!(
+        artist.description.as_deref(),
+        Some("French electronic music duo.")
+    );
+    assert_eq!(artist.subscribers.as_deref(), Some("7.23M subscribers"));
+    assert_eq!(
+        artist.banner_url.as_deref(),
+        Some("https://img/banner_large")
+    );
+    assert_eq!(
+        artist.thumbnail_url.as_deref(),
+        Some("https://img/avatar_544")
+    );
+    assert_eq!(
+        artist.top_songs_browse_id.as_deref(),
+        Some("VLOLAK5uy_top_songs")
+    );
+    assert_eq!(artist.top_songs.len(), 2);
+    assert_eq!(artist.top_songs[0].artist_refs.len(), 2);
+    assert_eq!(
+        artist.top_songs[0].artist_refs[1].browse_id.as_deref(),
+        Some("UCWhpbdGLnR8XtXLr0yl2nYA")
+    );
+    // Backfilled artist ref when track omitted artist column
+    assert_eq!(artist.top_songs[1].artists, vec!["Daft Punk"]);
+    assert_eq!(
+        artist.top_songs[1].artist_refs,
+        vec![ArtistRef {
+            name: "Daft Punk".into(),
+            browse_id: Some("UCRr1xG_2WIDs18a6cIiCxeA".into()),
+        }]
+    );
+
+    assert_eq!(artist.albums.len(), 1);
+    assert_eq!(artist.albums[0].browse_id, "MPREb_ram");
+    assert_eq!(artist.albums[0].subtitle, "2013");
+    assert_eq!(artist.albums[0].artist_refs.len(), 1);
+
+    assert_eq!(artist.singles.len(), 1);
+    assert_eq!(artist.singles[0].browse_id, "MPREb_single1");
+
+    assert_eq!(artist.related_artists.len(), 1);
+    assert_eq!(artist.related_artists[0].name, "Mr. Oizo");
+    assert_eq!(
+        artist.related_artists[0].browse_id,
+        "UCkjEqPY4fcDZFYER-rF8kmA"
+    );
+
+    // Visual header variant + description shelf fallback + title-run top_songs_browse_id
+    let visual_payload = json!({
+        "header": {
+            "musicVisualHeaderRenderer": {
+                "title": { "runs": [{ "text": "Indie Visual Artist" }] },
+                "subscriptionButton": {
+                    "subscribeButtonRenderer": {
+                        "longSubscriberCountText": { "runs": [{ "text": "42K subscribers" }] }
+                    }
+                },
+                "foregroundThumbnail": {
+                    "musicThumbnailRenderer": {
+                        "thumbnail": { "thumbnails": [{ "url": "https://img/vis_avatar", "width": 544, "height": 544 }] }
+                    }
+                },
+                "thumbnail": {
+                    "musicThumbnailRenderer": {
+                        "thumbnail": { "thumbnails": [{ "url": "https://img/vis_banner", "width": 1280, "height": 400 }] }
+                    }
+                }
+            }
+        },
+        "contents": {
+            "singleColumnBrowseResultsRenderer": {
+                "tabs": [{
+                    "tabRenderer": {
+                        "content": {
+                            "sectionListRenderer": {
+                                "contents": [
+                                    {
+                                        "musicShelfRenderer": {
+                                            "title": {
+                                                "runs": [{
+                                                    "text": "Songs",
+                                                    "navigationEndpoint": {
+                                                        "browseEndpoint": { "browseId": "VLOLAK5uy_vis_all" }
+                                                    }
+                                                }]
+                                            },
+                                            "contents": []
+                                        }
+                                    },
+                                    {
+                                        "musicDescriptionShelfRenderer": {
+                                            "description": { "runs": [{ "text": "Bio from about shelf." }] }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }]
+            }
+        }
+    });
+
+    let vis = parse_artist_detail_response("UC_visual_1", &visual_payload);
+    assert_eq!(vis.name, "Indie Visual Artist");
+    assert_eq!(vis.subscribers.as_deref(), Some("42K subscribers"));
+    assert_eq!(vis.thumbnail_url.as_deref(), Some("https://img/vis_avatar"));
+    assert_eq!(vis.banner_url.as_deref(), Some("https://img/vis_banner"));
+    assert_eq!(
+        vis.description.as_deref(),
+        Some("Bio from about shelf.")
+    );
+    assert_eq!(
+        vis.top_songs_browse_id.as_deref(),
+        Some("VLOLAK5uy_vis_all")
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Live integration smoke test (run via `cargo test -p ytm-api -- --ignored --nocapture`)
 // ---------------------------------------------------------------------------
 
@@ -1096,5 +1859,153 @@ async fn live_smoke_test_end_to_end() {
             assert!(!lines.is_empty());
         }
         other => panic!("expected Synced lyrics from LRCLIB, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "live network smoke test verifying clickable artist refs, artist search, and ArtistDetail"]
+async fn live_smoke_test_artist_lookup_and_page() {
+    let client = YtmClient::new().expect("client creation");
+
+    // 1. Search Songs for "Daft Punk" and verify a real UC... browse_id in track.artist_refs
+    let songs_res = client
+        .search("Daft Punk Instant Crush", SearchFilter::Songs)
+        .await
+        .expect("live search (Songs)");
+    assert!(!songs_res.tracks.is_empty(), "songs search should return tracks");
+    let song_artist_ref = songs_res.tracks[0]
+        .artist_refs
+        .iter()
+        .find(|r| {
+            r.name.eq_ignore_ascii_case("Daft Punk")
+                && r.browse_id.as_deref().is_some_and(|id| id.starts_with("UC"))
+        })
+        .expect("song track should have Daft Punk artist_ref with UC... browse_id");
+    let song_uc_id = song_artist_ref.browse_id.as_deref().unwrap();
+    println!(
+        "[live-artist] song.artist_refs: {:?} -> UC={song_uc_id}",
+        songs_res.tracks[0].artist_refs
+    );
+
+    // 2. Search Artists for "Daft Punk" and verify real UC... browse_id
+    let artists_res = client
+        .search("Daft Punk", SearchFilter::Artists)
+        .await
+        .expect("live search (Artists)");
+    println!(
+        "[live-artist] search(Artists): top_artist={:?}, {} artists (first={:?})",
+        artists_res.top_artist.as_ref().map(|a| (&a.name, &a.browse_id)),
+        artists_res.artists.len(),
+        artists_res.artists.first().map(|a| (&a.name, &a.browse_id))
+    );
+    let search_artist_uc = artists_res
+        .top_artist
+        .as_ref()
+        .map(|a| a.browse_id.as_str())
+        .or_else(|| artists_res.artists.first().map(|a| a.browse_id.as_str()))
+        .expect("SearchFilter::Artists must return at least one artist");
+    assert!(
+        search_artist_uc.starts_with("UC"),
+        "expected UC... browse_id from artist search, got {search_artist_uc}"
+    );
+
+    // 3. Search All for "Daft Punk" and verify top_artist + artists
+    let all_res = client
+        .search("Daft Punk", SearchFilter::All)
+        .await
+        .expect("live search (All)");
+    println!(
+        "[live-artist] search(All): top_artist={:?}, {} artists, {} tracks",
+        all_res.top_artist.as_ref().map(|a| (&a.name, &a.browse_id)),
+        all_res.artists.len(),
+        all_res.tracks.len()
+    );
+    assert!(
+        all_res
+            .top_artist
+            .as_ref()
+            .is_some_and(|a| a.browse_id.starts_with("UC")),
+        "search(All) for 'Daft Punk' should populate top_artist with UC... browse_id"
+    );
+
+    // 4. resolve_artist_browse_id (including " - Topic" suffix cleanup)
+    let resolved_uc = client
+        .resolve_artist_browse_id("Daft Punk - Topic")
+        .await
+        .expect("live resolve_artist_browse_id")
+        .expect("expected Some(UC...) for Daft Punk");
+    println!("[live-artist] resolve_artist_browse_id('Daft Punk - Topic') = {resolved_uc}");
+    assert!(resolved_uc.starts_with("UC"));
+
+    // 5. Full Artist Page via get_artist
+    let artist = client
+        .get_artist(song_uc_id)
+        .await
+        .expect("live get_artist");
+    println!(
+        "[live-artist] get_artist({song_uc_id}): name={:?} subs={:?} thumb={} banner={} top_songs={} top_songs_bid={:?} albums={} singles={} related={}",
+        artist.name,
+        artist.subscribers,
+        artist.thumbnail_url.is_some(),
+        artist.banner_url.is_some(),
+        artist.top_songs.len(),
+        artist.top_songs_browse_id,
+        artist.albums.len(),
+        artist.singles.len(),
+        artist.related_artists.len()
+    );
+    assert_eq!(artist.name, "Daft Punk");
+    assert!(artist.subscribers.is_some(), "artist subscribers should be populated");
+    assert!(artist.thumbnail_url.is_some(), "artist thumbnail_url should be populated");
+    assert!(artist.banner_url.is_some(), "artist banner_url should be populated");
+    assert!(!artist.top_songs.is_empty(), "artist top_songs should be non-empty");
+    assert!(
+        artist.top_songs.iter().all(|t| !t.artist_refs.is_empty()),
+        "every top song should have artist_refs populated"
+    );
+    assert!(!artist.albums.is_empty(), "artist albums should be non-empty");
+    assert!(!artist.singles.is_empty(), "artist singles should be non-empty");
+    assert!(
+        !artist.related_artists.is_empty(),
+        "artist related_artists should be non-empty"
+    );
+
+    // 6. Click one of the artist's albums via get_playlist and confirm it loads tracks with artist_refs
+    let first_album = &artist.albums[0];
+    let album_detail = client
+        .get_playlist(&first_album.browse_id, None)
+        .await
+        .expect("live get_playlist on artist album");
+    println!(
+        "[live-artist] album get_playlist({}): title={:?} tracks={} first_track_refs={:?}",
+        first_album.browse_id,
+        album_detail.title,
+        album_detail.tracks.len(),
+        album_detail.tracks.first().map(|t| &t.artist_refs)
+    );
+    assert!(
+        !album_detail.tracks.is_empty(),
+        "artist album should load tracks via get_playlist"
+    );
+    assert!(
+        !album_detail.tracks[0].artist_refs.is_empty(),
+        "album track should have clickable artist_refs"
+    );
+
+    // 7. Click "See all songs" via top_songs_browse_id if available
+    if let Some(ref top_bid) = artist.top_songs_browse_id {
+        let all_songs = client
+            .get_playlist(top_bid, None)
+            .await
+            .expect("live get_playlist on top_songs_browse_id");
+        println!(
+            "[live-artist] top_songs_browse_id({top_bid}): title={:?} tracks={}",
+            all_songs.title,
+            all_songs.tracks.len()
+        );
+        assert!(
+            !all_songs.tracks.is_empty(),
+            "top_songs_browse_id playlist should return tracks"
+        );
     }
 }

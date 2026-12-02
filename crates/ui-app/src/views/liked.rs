@@ -5,17 +5,25 @@ use egui::{
 
 use crate::app::{UiAction, YtMusicApp};
 use crate::icons::{self, Icon};
-use crate::theme;
+use crate::theme::{self, AlbumPalette};
 use crate::views;
 
-/// Liked Songs page: guest sign-in prompt OR gradient header card + scrollable track table.
+/// Liked Songs page: guest sign-in prompt OR dynamic-gradient hero card + interactive track table.
 pub fn render(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction>) {
+    let palette = app.palette();
+
     Frame::new()
-        .inner_margin(Margin::symmetric(28, 22))
+        .inner_margin(Margin::symmetric(28, 20))
         .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                views::render_nav_history_buttons(app, ui, actions);
+            });
+            ui.add_space(12.0);
+
             if app.account.is_none() {
                 views::render_sign_in_prompt(
                     ui,
+                    &palette,
                     Icon::HeartFilled,
                     "Sign in to access your Liked Songs",
                     "Connect your YouTube Music account to browse, shuffle, and rate your personal Liked Songs library.",
@@ -25,9 +33,12 @@ pub fn render(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction>) {
             }
 
             if let Some(err) = app.liked_error.clone() {
-                views::render_error_banner(ui, &format!("Couldn't load Liked Songs: {err}"), || {
-                    actions.push(UiAction::RefreshLiked);
-                });
+                views::render_error_banner(
+                    ui,
+                    &palette,
+                    &format!("Couldn't load Liked Songs: {err}"),
+                    || actions.push(UiAction::RefreshLiked),
+                );
                 ui.add_space(12.0);
             }
 
@@ -52,29 +63,48 @@ pub fn render(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction>) {
                 .id_salt("liked_songs_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    // Rich obsidian-crimson header card
-                    Frame::new()
-                        .fill(Color32::from_rgb(0x1E, 0x16, 0x1D))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x3D, 0x22, 0x2D)))
+                    // Lush dynamic-palette hero header card
+                    let avail_w = ui.available_width();
+                    let hero_h_id = ui.id().with("liked_hero_h");
+                    let prev_h = ui
+                        .ctx()
+                        .data_mut(|d| d.get_temp::<f32>(hero_h_id))
+                        .unwrap_or(164.0);
+                    let hero_origin = ui.cursor().min;
+                    let hero_bg_rect = Rect::from_min_size(hero_origin, vec2(avail_w, prev_h));
+                    theme::paint_hero_card_backdrop(ui.painter(), hero_bg_rect, 14.0, &palette);
+
+                    let resp = Frame::new()
+                        .fill(Color32::TRANSPARENT)
                         .corner_radius(CornerRadius::same(14))
                         .inner_margin(Margin::same(22))
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            ui.set_width((avail_w - 44.0).max(200.0));
                             ui.horizontal(|ui| {
-                                // Emblem square tile
+                                // Emblem square tile in dynamic album accent
                                 let (tile_rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(112.0), Sense::hover());
-                                ui.painter().rect_filled(
+                                    ui.allocate_exact_size(Vec2::splat(114.0), Sense::hover());
+                                theme::paint_rounded_gradient_rect(
+                                    ui.painter(),
                                     tile_rect,
-                                    CornerRadius::same(12),
-                                    theme::ACCENT,
+                                    12.0,
+                                    palette.primary_hover,
+                                    palette.secondary,
+                                    palette.primary,
+                                    Stroke::new(1.0_f32, palette.primary_alpha(120)),
                                 );
-                                let hr = Rect::from_center_size(tile_rect.center(), Vec2::splat(48.0));
-                                icons::paint_icon(ui.painter(), hr, Icon::HeartFilled, Color32::WHITE);
+                                let hr =
+                                    Rect::from_center_size(tile_rect.center(), Vec2::splat(48.0));
+                                icons::paint_icon(
+                                    ui.painter(),
+                                    hr,
+                                    Icon::HeartFilled,
+                                    palette.on_primary,
+                                );
 
                                 ui.add_space(18.0);
                                 ui.vertical(|ui| {
-                                    theme::badge(ui, "LIBRARY PLAYLIST", true);
+                                    theme::badge(ui, &palette, "LIBRARY PLAYLIST", true);
                                     ui.add_space(6.0);
                                     ui.label(
                                         RichText::new("Liked Songs")
@@ -96,7 +126,8 @@ pub fn render(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction>) {
                                     ui.add_space(12.0);
 
                                     ui.horizontal(|ui| {
-                                        if theme::accent_pill_button(ui, "Play All").clicked()
+                                        if theme::accent_pill_button(ui, &palette, "Play All")
+                                            .clicked()
                                             && !detail.tracks.is_empty()
                                         {
                                             actions.push(UiAction::PlayTrack {
@@ -105,7 +136,8 @@ pub fn render(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction>) {
                                                 index: 0,
                                             });
                                         }
-                                        if theme::pill_button(ui, "Shuffle Play", false).clicked()
+                                        if theme::pill_button(ui, &palette, "Shuffle Play", false)
+                                            .clicked()
                                             && !detail.tracks.is_empty()
                                         {
                                             actions.push(UiAction::ShufflePlayTracks(
@@ -118,8 +150,8 @@ pub fn render(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction>) {
                                             32.0,
                                             15.0,
                                             theme::TEXT_SECONDARY,
-                                            theme::TEXT_PRIMARY,
-                                            Some(theme::BG_SURFACE),
+                                            palette.primary_hover,
+                                            Some(palette.bg_surface),
                                             "Refresh Liked Songs",
                                         )
                                         .clicked()
@@ -130,6 +162,11 @@ pub fn render(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction>) {
                                 });
                             });
                         });
+                    let actual_h = resp.response.rect.height();
+                    ui.ctx().data_mut(|d| d.insert_temp(hero_h_id, actual_h));
+                    if (actual_h - prev_h).abs() > 0.5 {
+                        ui.ctx().request_repaint();
+                    }
 
                     ui.add_space(18.0);
 
@@ -142,8 +179,7 @@ pub fn render(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction>) {
                         return;
                     }
 
-                    // Clean table header row
-                    render_table_header(ui, true);
+                    render_table_header(ui, &palette, true);
                     ui.add_space(6.0);
 
                     for (idx, track) in detail.tracks.iter().enumerate() {
@@ -169,7 +205,9 @@ pub fn render(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction>) {
                         ui.vertical_centered(|ui| {
                             if app.liked_loading_more {
                                 ui.spinner();
-                            } else if theme::pill_button(ui, "Load more songs", false).clicked() {
+                            } else if theme::pill_button(ui, &palette, "Load more songs", false)
+                                .clicked()
+                            {
                                 actions.push(UiAction::LoadMoreLiked);
                             }
                         });
@@ -179,7 +217,7 @@ pub fn render(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction>) {
         });
 }
 
-pub fn render_table_header(ui: &mut Ui, show_album: bool) {
+pub fn render_table_header(ui: &mut Ui, palette: &AlbumPalette, show_album: bool) {
     let avail_w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(avail_w, 24.0), Sense::hover());
 
@@ -188,7 +226,7 @@ pub fn render_table_header(ui: &mut Ui, show_album: bool) {
             egui::pos2(rect.min.x, rect.max.y),
             egui::pos2(rect.max.x, rect.max.y),
         ],
-        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+        Stroke::new(1.0_f32, palette.border_subtle),
     );
 
     ui.painter().text(

@@ -1,7 +1,9 @@
+use std::collections::HashMap;
+
 use ytm_core::{
-    AccountInfo, HomeFeed, HomeItem, HomeSection, LikeStatus, LyricLine, Lyrics, LyricsSource,
-    PlaybackSnapshot, PlaybackStatus, PlaylistDetail, PlaylistSummary, RepeatMode, SearchResults,
-    Track,
+    AccountInfo, ArtistDetail, ArtistRef, ArtistSummary, HomeFeed, HomeItem, HomeSection,
+    LikeStatus, LyricLine, Lyrics, LyricsSource, PlaybackSnapshot, PlaybackStatus, PlaylistDetail,
+    PlaylistSummary, RepeatMode, SearchResults, Track,
 };
 
 /// Explicit CLI-only demo screen selector for deterministic verifier screenshots.
@@ -10,7 +12,9 @@ pub enum DemoView {
     Home,
     Liked,
     Playlists,
+    Search,
     Karaoke,
+    Artist,
     Auth,
 }
 
@@ -20,9 +24,50 @@ impl DemoView {
             "home" | "discover" => Some(Self::Home),
             "liked" | "liked-songs" => Some(Self::Liked),
             "playlists" | "playlist" => Some(Self::Playlists),
+            "search" => Some(Self::Search),
             "karaoke" | "lyrics" => Some(Self::Karaoke),
+            "artist" => Some(Self::Artist),
             "auth" | "login" | "signin" => Some(Self::Auth),
             _ => None,
+        }
+    }
+}
+
+/// Optional CLI demo album-cover color override to verify dynamic album-art theme adaptation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DemoCover {
+    Indigo,
+    Emerald,
+    Amber,
+    Crimson,
+    Magenta,
+    Cyan,
+    Violet,
+}
+
+impl DemoCover {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "indigo" | "cobalt" | "blue" => Some(Self::Indigo),
+            "emerald" | "green" | "mint" => Some(Self::Emerald),
+            "amber" | "gold" | "orange" => Some(Self::Amber),
+            "crimson" | "coral" | "red" => Some(Self::Crimson),
+            "magenta" | "pink" => Some(Self::Magenta),
+            "cyan" | "teal" => Some(Self::Cyan),
+            "violet" | "purple" | "amethyst" => Some(Self::Violet),
+            _ => None,
+        }
+    }
+
+    pub fn demo_url(self) -> &'static str {
+        match self {
+            Self::Indigo => "demo://cobalt_midnight_horizon",
+            Self::Emerald => "demo://emerald_shibuya_rain",
+            Self::Amber => "demo://amber_solaris_drift",
+            Self::Crimson => "demo://crimson_analog_overdrive",
+            Self::Magenta => "demo://magenta_neon_pulse",
+            Self::Cyan => "demo://cyan_nocturne_city",
+            Self::Violet => "demo://violet_nora_starlight",
         }
     }
 }
@@ -37,12 +82,22 @@ pub struct DemoSeed {
     pub search_results: SearchResults,
     pub snapshot: PlaybackSnapshot,
     pub lyrics: Lyrics,
+    pub featured_artist: ArtistDetail,
+    pub artists_by_id: HashMap<String, ArtistDetail>,
 }
 
+fn artist_ref(name: &str, browse_id: &str) -> ArtistRef {
+    ArtistRef {
+        name: name.to_owned(),
+        browse_id: Some(browse_id.to_owned()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn track(
     id: &str,
     title: &str,
-    artists: &[&str],
+    artist_links: &[(&str, &str)],
     album: &str,
     duration_secs: u64,
     art: &str,
@@ -51,7 +106,11 @@ fn track(
     Track {
         video_id: id.to_owned(),
         title: title.to_owned(),
-        artists: artists.iter().map(|s| (*s).to_owned()).collect(),
+        artists: artist_links.iter().map(|(n, _)| (*n).to_owned()).collect(),
+        artist_refs: artist_links
+            .iter()
+            .map(|(n, bid)| artist_ref(n, bid))
+            .collect(),
         album: Some(album.to_owned()),
         duration_secs: Some(duration_secs),
         thumbnail_url: Some(format!("demo://{art}")),
@@ -67,6 +126,7 @@ fn playlist(
     subtitle: &str,
     count: &str,
     art: &str,
+    artists: &[(&str, &str)],
 ) -> PlaylistSummary {
     PlaylistSummary {
         browse_id: browse_id.to_owned(),
@@ -75,87 +135,110 @@ fn playlist(
         subtitle: subtitle.to_owned(),
         track_count: Some(count.to_owned()),
         thumbnail_url: Some(format!("demo://{art}")),
+        artist_refs: artists.iter().map(|(n, bid)| artist_ref(n, bid)).collect(),
     }
 }
 
-/// Builds a rich, realistic demo dataset including accented and Cyrillic/CJK titles.
+fn artist_summary(browse_id: &str, name: &str, subtitle: &str, art: &str) -> ArtistSummary {
+    ArtistSummary {
+        browse_id: browse_id.to_owned(),
+        name: name.to_owned(),
+        subtitle: subtitle.to_owned(),
+        thumbnail_url: Some(format!("demo://{art}")),
+    }
+}
+
+/// Builds a rich, realistic demo dataset with distinct vivid procedural covers,
+/// clickable `artist_refs`, Unicode titles, and full `ArtistDetail` pages.
 pub fn build_demo_seed() -> DemoSeed {
     let t1 = track(
         "demo_midnight_city",
         "Midnight Horizon (Studio Edit)",
-        &["Nora Vance", "Kaito"],
+        &[
+            ("Nora Vance", "UC_DEMO_NORA_VANCE"),
+            ("Kaito", "UC_DEMO_KAITO"),
+        ],
         "Obsidian Nights",
         243,
-        "midnight_horizon",
+        "cobalt_midnight_horizon",
         LikeStatus::Liked,
     );
     let t2 = track(
         "demo_neon_pulse",
         "Neon Pulse",
-        &["Mireille"],
+        &[("Mireille", "UC_DEMO_MIREILLE")],
         "Afterhours Vol. 2",
         214,
-        "neon_pulse",
+        "magenta_neon_pulse",
         LikeStatus::Liked,
     );
     let t3 = track(
         "demo_solaris",
         "Solaris Drift",
-        &["Kieran & The Echoes"],
+        &[("Kieran & The Echoes", "UC_DEMO_KIERAN")],
         "Low Orbit",
         268,
-        "solaris_drift",
+        "amber_solaris_drift",
         LikeStatus::Indifferent,
     );
     let t4 = track(
         "demo_nocturne",
         "Ночной Город (Nocturne)",
-        &["Северный Ветер"],
+        &[("Северный Ветер", "UC_DEMO_SEVERNY")],
         "Тихий Эфир",
         197,
-        "nocturne_ru",
+        "cyan_nocturne_ru",
         LikeStatus::Liked,
     );
     let t5 = track(
         "demo_tokyo_rain",
         "Shibuya Rain — 渋谷の雨",
-        &["Haruka Sato"],
+        &[("Haruka Sato", "UC_DEMO_HARUKA")],
         "Late Train Home",
         231,
-        "shibuya_rain",
+        "emerald_shibuya_rain",
         LikeStatus::Liked,
     );
     let t6 = track(
         "demo_velvet_static",
         "Velvet Static",
-        &["Céline Moreau"],
+        &[
+            ("Nora Vance", "UC_DEMO_NORA_VANCE"),
+            ("Céline Moreau", "UC_DEMO_CELINE"),
+        ],
         "Chromatic",
         185,
-        "velvet_static",
+        "magenta_velvet_static",
         LikeStatus::Indifferent,
     );
     let t7 = track(
         "demo_mirage",
         "Glass Mirage",
-        &["Taro & June"],
+        &[
+            ("Nora Vance", "UC_DEMO_NORA_VANCE"),
+            ("Taro & June", "UC_DEMO_TARO"),
+        ],
         "Refraction",
         252,
-        "glass_mirage",
+        "emerald_glass_mirage",
         LikeStatus::Liked,
     );
     let t8 = track(
         "demo_overdrive",
         "Analog Overdrive",
-        &["Riftline"],
+        &[("Riftline", "UC_DEMO_RIFTLINE")],
         "Clutch Sessions",
         206,
-        "analog_overdrive",
+        "crimson_analog_overdrive",
         LikeStatus::Liked,
     );
     let t9 = track(
         "demo_amber",
         "Amber Telemetry",
-        &["Soren Lind"],
+        &[
+            ("Nora Vance", "UC_DEMO_NORA_VANCE"),
+            ("Soren Lind", "UC_DEMO_SOREN"),
+        ],
         "Nordic Tape",
         228,
         "amber_telemetry",
@@ -164,10 +247,10 @@ pub fn build_demo_seed() -> DemoSeed {
     let t10 = track(
         "demo_starlight",
         "Starlight Boulevard",
-        &["Luna Park"],
+        &[("Nora Vance", "UC_DEMO_NORA_VANCE")],
         "Midnight Signals",
         240,
-        "starlight_blvd",
+        "violet_nora_starlight",
         LikeStatus::Liked,
     );
 
@@ -176,43 +259,258 @@ pub fn build_demo_seed() -> DemoSeed {
         "Deep Focus & Clutch",
         "Synthwave, chillstep & zero-distraction beats",
         "42 songs",
-        "pl_focus",
+        "crimson_pl_focus",
+        &[],
     );
     let pl2 = playlist(
         "VLPL_MIDNIGHT",
         "Obsidian Late Night",
         "Curated dark electronic & downtempo",
         "36 songs",
-        "pl_midnight",
+        "cobalt_pl_midnight",
+        &[],
     );
     let pl3 = playlist(
         "VLPL_LOFI",
         "Analog Lo-Fi Studio",
         "Warm tape hiss & mellow keys",
         "58 songs",
-        "pl_lofi",
+        "emerald_pl_lofi",
+        &[],
     );
     let pl4 = playlist(
         "VLPL_DRIVE",
         "Highway 2 AM",
         "Retrowave, dream pop & neon guitars",
         "29 songs",
-        "pl_drive",
+        "amber_pl_drive",
+        &[],
     );
     let pl5 = playlist(
         "VLPL_INDIE",
         "Nordic Indie Acoustic",
         "Crisp studio sessions from Stockholm & Oslo",
         "31 songs",
-        "pl_indie",
+        "sage_pl_indie",
+        &[],
     );
     let pl6 = playlist(
         "VLPL_JAPAN",
         "Tokyo City Pop Essentials",
         "80s grooves & modern Shibuya revival",
         "44 songs",
-        "pl_tokyo",
+        "magenta_pl_tokyo",
+        &[],
     );
+
+    // Artist albums & singles for Nora Vance
+    let alb1 = playlist(
+        "MPREb_NORA_OBSIDIAN",
+        "Obsidian Nights",
+        "Album · 2025",
+        "12 songs",
+        "cobalt_midnight_horizon",
+        &[("Nora Vance", "UC_DEMO_NORA_VANCE")],
+    );
+    let alb2 = playlist(
+        "MPREb_NORA_SIGNALS",
+        "Midnight Signals",
+        "Album · 2024",
+        "10 songs",
+        "violet_nora_starlight",
+        &[("Nora Vance", "UC_DEMO_NORA_VANCE")],
+    );
+    let alb3 = playlist(
+        "MPREb_NORA_REFRACTION",
+        "Refraction (Deluxe)",
+        "Album · 2023",
+        "14 songs",
+        "emerald_glass_mirage",
+        &[("Nora Vance", "UC_DEMO_NORA_VANCE")],
+    );
+    let alb4 = playlist(
+        "MPREb_NORA_TAPE",
+        "Nordic Tape Sessions",
+        "Album · 2022",
+        "9 songs",
+        "amber_telemetry",
+        &[("Nora Vance", "UC_DEMO_NORA_VANCE")],
+    );
+
+    let sng1 = playlist(
+        "MPREb_NORA_S1",
+        "Velvet Static (Single)",
+        "Single · 2026",
+        "2 songs",
+        "magenta_velvet_static",
+        &[("Nora Vance", "UC_DEMO_NORA_VANCE")],
+    );
+    let sng2 = playlist(
+        "MPREb_NORA_S2",
+        "Zero Latency EP",
+        "EP · 2025",
+        "4 songs",
+        "cyan_kaito_ep",
+        &[("Nora Vance", "UC_DEMO_NORA_VANCE")],
+    );
+    let sng3 = playlist(
+        "MPREb_NORA_S3",
+        "Afterglow Live at Berghain",
+        "Single · 2025",
+        "3 songs",
+        "crimson_overdrive_live",
+        &[("Nora Vance", "UC_DEMO_NORA_VANCE")],
+    );
+    let sng4 = playlist(
+        "MPREb_NORA_S4",
+        "Shibuya Frequency (Remix)",
+        "Single · 2024",
+        "2 songs",
+        "emerald_shibuya_rain",
+        &[("Nora Vance", "UC_DEMO_NORA_VANCE")],
+    );
+
+    let art_nora = artist_summary(
+        "UC_DEMO_NORA_VANCE",
+        "Nora Vance",
+        "4.8M monthly listeners",
+        "violet_nora_avatar",
+    );
+    let art_kaito = artist_summary(
+        "UC_DEMO_KAITO",
+        "Kaito",
+        "2.1M monthly listeners",
+        "cyan_kaito_avatar",
+    );
+    let art_mireille = artist_summary(
+        "UC_DEMO_MIREILLE",
+        "Mireille",
+        "3.4M monthly listeners",
+        "magenta_neon_avatar",
+    );
+    let art_haruka = artist_summary(
+        "UC_DEMO_HARUKA",
+        "Haruka Sato",
+        "1.9M monthly listeners",
+        "emerald_shibuya_avatar",
+    );
+    let art_kieran = artist_summary(
+        "UC_DEMO_KIERAN",
+        "Kieran & The Echoes",
+        "1.2M monthly listeners",
+        "amber_solaris_avatar",
+    );
+    let art_riftline = artist_summary(
+        "UC_DEMO_RIFTLINE",
+        "Riftline",
+        "980K monthly listeners",
+        "crimson_overdrive_avatar",
+    );
+
+    let nora_detail = ArtistDetail {
+        browse_id: "UC_DEMO_NORA_VANCE".to_owned(),
+        name: "Nora Vance".to_owned(),
+        description: Some(
+            "Stockholm-born electronic producer and vocalist blending analog modular synths, late-night shoegaze textures, and razor-crisp studio drums. Her albums Obsidian Nights and Midnight Signals became cult staples for deep-focus studio sessions and midnight drives across Europe and Tokyo."
+                .to_owned(),
+        ),
+        subscribers: Some("1.84M subscribers · 4.8M monthly listeners".to_owned()),
+        thumbnail_url: Some("demo://violet_nora_avatar".to_owned()),
+        banner_url: Some("demo://violet_nora_banner".to_owned()),
+        top_songs: vec![
+            t10.clone(),
+            t1.clone(),
+            t7.clone(),
+            t6.clone(),
+            t9.clone(),
+        ],
+        top_songs_browse_id: Some("VLPL_NORA_TOP".to_owned()),
+        albums: vec![alb1, alb2, alb3, alb4],
+        singles: vec![sng1, sng2, sng3, sng4],
+        related_artists: vec![
+            art_kaito.clone(),
+            art_mireille.clone(),
+            art_haruka.clone(),
+            art_kieran.clone(),
+            art_riftline.clone(),
+        ],
+    };
+
+    let mut artists_by_id = HashMap::new();
+    artists_by_id.insert(nora_detail.browse_id.clone(), nora_detail.clone());
+
+    // Build secondary demo artists so clicking related artists / other artists in demo mode works seamlessly!
+    let secondary_artists = [
+        (
+            "UC_DEMO_KAITO",
+            "Kaito",
+            "Tokyo-based sound designer crafting glacial ambient techno and iridescent midnight synth arpeggios.",
+            "920K subscribers · 2.1M monthly listeners",
+            "demo://cyan_kaito_avatar",
+            "demo://cyan_kaito_banner",
+            vec![t1.clone(), t4.clone(), t5.clone()],
+        ),
+        (
+            "UC_DEMO_MIREILLE",
+            "Mireille",
+            "Parisian dream-pop composer pairing lush vintage Juno pads with hypnotic French vocal harmonies.",
+            "1.4M subscribers · 3.4M monthly listeners",
+            "demo://magenta_neon_avatar",
+            "demo://magenta_neon_banner",
+            vec![t2.clone(), t6.clone(), t10.clone()],
+        ),
+        (
+            "UC_DEMO_HARUKA",
+            "Haruka Sato",
+            "Modern Shibuya city-pop songwriter fusing crisp electric pianos, bass grooves, and rain-soaked Tokyo atmosphere.",
+            "810K subscribers · 1.9M monthly listeners",
+            "demo://emerald_shibuya_avatar",
+            "demo://emerald_shibuya_banner",
+            vec![t5.clone(), t7.clone(), t1.clone()],
+        ),
+        (
+            "UC_DEMO_KIERAN",
+            "Kieran & The Echoes",
+            "Atmospheric post-rock and analog synth quartet known for sweeping golden-hour instrumentals.",
+            "640K subscribers · 1.2M monthly listeners",
+            "demo://amber_solaris_avatar",
+            "demo://amber_solaris_banner",
+            vec![t3.clone(), t9.clone(), t8.clone()],
+        ),
+        (
+            "UC_DEMO_RIFTLINE",
+            "Riftline",
+            "High-energy darksynth and precision breakbeat producer engineered for late-night clutch focus.",
+            "510K subscribers · 980K monthly listeners",
+            "demo://crimson_overdrive_avatar",
+            "demo://crimson_overdrive_banner",
+            vec![t8.clone(), t2.clone(), t1.clone()],
+        ),
+    ];
+
+    for (bid, name, bio, subs, thumb, banner, songs) in secondary_artists {
+        artists_by_id.insert(
+            bid.to_owned(),
+            ArtistDetail {
+                browse_id: bid.to_owned(),
+                name: name.to_owned(),
+                description: Some(bio.to_owned()),
+                subscribers: Some(subs.to_owned()),
+                thumbnail_url: Some(thumb.to_owned()),
+                banner_url: Some(banner.to_owned()),
+                top_songs: songs,
+                top_songs_browse_id: Some(format!("VLPL_{bid}")),
+                albums: vec![pl2.clone(), pl3.clone(), pl4.clone()],
+                singles: vec![pl6.clone(), pl1.clone()],
+                related_artists: vec![
+                    art_nora.clone(),
+                    art_kaito.clone(),
+                    art_mireille.clone(),
+                    art_haruka.clone(),
+                ],
+            },
+        );
+    }
 
     let home_feed = HomeFeed {
         sections: vec![
@@ -278,10 +576,10 @@ pub fn build_demo_seed() -> DemoSeed {
     };
 
     let liked_tracks = vec![
+        t5.clone(),
         t1.clone(),
         t2.clone(),
         t4.clone(),
-        t5.clone(),
         t7.clone(),
         t8.clone(),
         t9.clone(),
@@ -293,29 +591,29 @@ pub fn build_demo_seed() -> DemoSeed {
         title: "Liked Songs".to_owned(),
         subtitle: "Your personal YouTube Music favorites".to_owned(),
         description: Some("Synced directly with your YouTube Music library.".to_owned()),
-        thumbnail_url: t1.thumbnail_url.clone(),
-        tracks: liked_tracks.clone(),
+        thumbnail_url: t5.thumbnail_url.clone(),
+        tracks: liked_tracks,
         continuation: Some("demo_more_liked".to_owned()),
     };
 
     let playlists = vec![pl1.clone(), pl2.clone(), pl3.clone(), pl4, pl5, pl6];
 
     let search_results = SearchResults {
-        top_result: Some(HomeItem::Track(t1.clone())),
-        tracks: vec![t1.clone(), t2.clone(), t3.clone(), t4.clone(), t5.clone()],
+        top_result: None,
+        top_artist: Some(art_nora.clone()),
+        tracks: vec![t1.clone(), t10.clone(), t2.clone(), t5.clone(), t3.clone()],
         playlists: vec![pl1, pl2, pl3],
+        artists: vec![
+            art_nora,
+            art_kaito,
+            art_mireille,
+            art_haruka,
+            art_kieran,
+            art_riftline,
+        ],
     };
 
-    let queue = vec![
-        t1.clone(),
-        t2,
-        t3,
-        t4,
-        t5,
-        t6,
-        t7,
-        t8,
-    ];
+    let queue = vec![t1.clone(), t2, t3, t4, t5, t6, t7, t8];
 
     let snapshot = PlaybackSnapshot {
         status: PlaybackStatus::Playing,
@@ -402,7 +700,7 @@ pub fn build_demo_seed() -> DemoSeed {
         account: AccountInfo {
             name: "Alex Mercer".to_owned(),
             handle: Some("@alexmercer".to_owned()),
-            avatar_url: Some("demo://avatar_alex".to_owned()),
+            avatar_url: Some("demo://cobalt_avatar_alex".to_owned()),
         },
         home_feed,
         explore_feed,
@@ -411,5 +709,7 @@ pub fn build_demo_seed() -> DemoSeed {
         search_results,
         snapshot,
         lyrics,
+        featured_artist: nora_detail,
+        artists_by_id,
     }
 }

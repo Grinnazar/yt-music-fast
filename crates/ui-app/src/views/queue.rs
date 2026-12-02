@@ -2,20 +2,25 @@ use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Rect, RichText, ScrollArea,
     Sense, Stroke, Vec2, pos2, vec2,
 };
+use ytm_core::PlaybackStatus;
 
 use crate::app::{UiAction, YtMusicApp};
 use crate::icons::{self, Icon};
 use crate::theme;
+use crate::views;
 
-/// Toggleable right-hand Up Next Queue drawer.
+/// Toggleable right-hand Up Next Queue drawer with dynamic palette tint, animated equalizer bars,
+/// clickable artists on every row, and right-click context menus.
 pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+    let palette = app.palette();
+
     egui::SidePanel::right("up_next_queue_drawer")
-        .exact_width(332.0)
+        .exact_width(340.0)
         .resizable(false)
         .frame(
             Frame::new()
-                .fill(theme::BG_CHROME)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                .fill(palette.bg_sidebar)
+                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
                 .inner_margin(Margin::symmetric(16, 16)),
         )
         .show(ctx, |ui| {
@@ -28,7 +33,12 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                         .color(theme::TEXT_PRIMARY),
                 );
                 ui.add_space(6.0);
-                theme::badge(ui, &format!("{}", app.snapshot.queue.len()), false);
+                theme::badge(
+                    ui,
+                    &palette,
+                    &format!("{}", app.snapshot.queue.len()),
+                    false,
+                );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icons::icon_button(
@@ -46,7 +56,7 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                         actions.push(UiAction::ToggleQueueDrawer);
                     }
                     if !app.snapshot.queue.is_empty()
-                        && theme::pill_button(ui, "Clear", false).clicked()
+                        && theme::pill_button(ui, &palette, "Clear", false).clicked()
                     {
                         actions.push(UiAction::ClearQueue);
                     }
@@ -81,6 +91,7 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
 
             let queue = app.snapshot.queue.clone();
             let current_idx = app.snapshot.queue_index;
+            let is_playing_global = matches!(app.snapshot.status, PlaybackStatus::Playing);
 
             ScrollArea::vertical()
                 .id_salt("queue_drawer_scroll")
@@ -88,37 +99,48 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                 .show(ui, |ui| {
                     for (idx, track) in queue.iter().enumerate() {
                         let is_active = current_idx == Some(idx);
-                        let row_h = 52.0;
+                        let row_h = 54.0;
                         let (rect, resp) = ui.allocate_exact_size(
                             vec2(ui.available_width(), row_h),
                             Sense::click(),
                         );
                         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                        let mut artist_clicked = false;
 
                         if ui.is_rect_visible(rect) {
-                            let hovered = resp.hovered();
-                            let bg = if is_active {
-                                Color32::from_rgba_unmultiplied(0xFF, 0x3B, 0x5C, 24)
-                            } else if hovered {
-                                theme::BG_SURFACE
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            if bg != Color32::TRANSPARENT {
-                                ui.painter()
-                                    .rect_filled(rect, CornerRadius::same(8), bg);
-                            }
+                            let hovered = ui.rect_contains_pointer(rect);
+                            let hover_t = ui
+                                .ctx()
+                                .animate_bool_with_time(resp.id.with("q_h"), hovered, 0.12);
+
                             if is_active {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(8),
+                                    palette.primary_alpha((26.0 + hover_t * 14.0).round() as u8),
+                                );
                                 let bar = Rect::from_min_size(
                                     pos2(rect.min.x, rect.min.y + 10.0),
                                     vec2(3.0, row_h - 20.0),
                                 );
-                                ui.painter()
-                                    .rect_filled(bar, CornerRadius::same(2), theme::ACCENT);
+                                ui.painter().rect_filled(
+                                    bar,
+                                    CornerRadius::same(2),
+                                    palette.primary,
+                                );
+                            } else if hover_t > 0.01 {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(8),
+                                    theme::with_alpha(
+                                        palette.bg_surface,
+                                        (hover_t * 230.0).round() as u8,
+                                    ),
+                                );
                             }
 
                             let art_rect = Rect::from_min_size(
-                                pos2(rect.min.x + 8.0, rect.min.y + 7.0),
+                                pos2(rect.min.x + 8.0, rect.min.y + 8.0),
                                 Vec2::splat(38.0),
                             );
                             app.art_cache.paint_thumbnail(
@@ -128,6 +150,25 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                                 CornerRadius::same(6),
                                 &track.video_id,
                             );
+
+                            // Animated equalizer overlay on active queue track artwork
+                            if is_active {
+                                ui.painter().rect_filled(
+                                    art_rect,
+                                    CornerRadius::same(6),
+                                    Color32::from_black_alpha(135),
+                                );
+                                let eq_rect =
+                                    Rect::from_center_size(art_rect.center(), vec2(15.0, 15.0));
+                                let time = ui.input(|i| i.time);
+                                icons::paint_equalizer_bars(
+                                    ui.painter(),
+                                    eq_rect,
+                                    palette.primary_hover,
+                                    is_playing_global,
+                                    time,
+                                );
+                            }
 
                             let dur_w = 42.0;
                             let text_rect = Rect::from_min_max(
@@ -147,20 +188,21 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                                         .size(13.0)
                                         .strong()
                                         .color(if is_active {
-                                            theme::ACCENT_HOVER
+                                            palette.primary_hover
                                         } else {
                                             theme::TEXT_PRIMARY
                                         }),
                                 )
                                 .truncate(),
                             );
-                            text_ui.add(
-                                egui::Label::new(
-                                    RichText::new(track.artists_display())
-                                        .size(11.5)
-                                        .color(theme::TEXT_SECONDARY),
-                                )
-                                .truncate(),
+                            let links = track.artist_links();
+                            artist_clicked = views::clickable_artists_line(
+                                &mut text_ui,
+                                &palette,
+                                &links,
+                                11.5,
+                                theme::TEXT_SECONDARY,
+                                actions,
                             );
 
                             ui.painter().text(
@@ -169,16 +211,20 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                                 track.duration_display(),
                                 egui::FontId::monospace(11.5),
                                 if is_active {
-                                    theme::ACCENT_HOVER
+                                    palette.primary_hover
                                 } else {
                                     theme::TEXT_MUTED
                                 },
                             );
                         }
 
-                        if resp.clicked() {
+                        if resp.clicked() && !artist_clicked {
                             actions.push(UiAction::PlayQueueIndex(idx));
                         }
+
+                        resp.context_menu(|ui| {
+                            views::render_track_context_menu(ui, track, actions);
+                        });
                     }
                 });
         });

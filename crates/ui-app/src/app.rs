@@ -1,29 +1,35 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use audio_engine::AudioEngineHandle;
-use egui::{Align2, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
+use egui::{Align2, CornerRadius, Frame, Margin, PointerButton, RichText, Stroke, Vec2};
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc, watch};
 use ytm_api::YtmClient;
 use ytm_core::{
-    AccountInfo, AudioCommand, AudioEvent, HomeFeed, HomeItem, LikeStatus, Lyrics, NextQueue,
-    PlaybackSnapshot, PlaybackStatus, PlaylistDetail, PlaylistSummary, SearchFilter, SearchResults,
-    Track,
+    AccountInfo, ArtistDetail, AudioCommand, AudioEvent, HomeFeed, HomeItem, LikeStatus, Lyrics,
+    NextQueue, PlaybackSnapshot, PlaybackStatus, PlaylistDetail, PlaylistSummary, SearchFilter,
+    SearchResults, Track,
 };
 
 use crate::art_cache::ArtCache;
-use crate::demo::{DemoView, build_demo_seed};
-use crate::theme;
+use crate::demo::{DemoCover, DemoView, build_demo_seed};
+use crate::icons::{self, Icon};
+use crate::theme::{self, AlbumPalette, DynamicTheme};
 use crate::views;
+
+const MAX_NAV_HISTORY: usize = 50;
+const MAX_ARTIST_CACHE: usize = 16;
 
 /// CLI configuration options parsed in `main.rs`.
 #[derive(Debug, Clone, Default)]
 pub struct CliOptions {
     pub screenshot: Option<PathBuf>,
     pub demo_view: Option<DemoView>,
+    pub demo_cover: Option<DemoCover>,
 }
 
 /// Top-level workspace navigation destination.
@@ -34,6 +40,7 @@ pub enum NavTab {
     Playlists,
     Search,
     Karaoke,
+    Artist,
 }
 
 /// Discover sub-mode switcher (`Home` vs `Explore`).
@@ -43,10 +50,30 @@ pub enum DiscoverMode {
     Explore,
 }
 
+/// Concrete navigation snapshot stored in browser-style `Back` / `Forward` history stacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavDestination {
+    Discover(DiscoverMode),
+    LikedSongs,
+    Playlists,
+    PlaylistDetail {
+        browse_id: String,
+        summary: Option<PlaylistSummary>,
+    },
+    Search,
+    Karaoke,
+    Artist {
+        name: String,
+        browse_id: Option<String>,
+    },
+}
+
 /// All user actions produced by view modules and dispatched centrally by `YtMusicApp`.
 #[derive(Debug, Clone)]
 pub enum UiAction {
     Navigate(NavTab),
+    NavBack,
+    NavForward,
     SwitchDiscover(DiscoverMode),
     RefreshDiscover,
     LoadMoreDiscover,
@@ -59,6 +86,12 @@ pub enum UiAction {
     },
     ClosePlaylistDetail,
     LoadMorePlaylistDetail,
+    OpenArtist {
+        name: String,
+        browse_id: Option<String>,
+    },
+    RetryArtist,
+    ToggleArtistBio,
     SubmitSearch,
     SetSearchFilter(SearchFilter),
     PlayTrack {
@@ -115,6 +148,11 @@ enum AsyncResult {
         browse_id: String,
         append: bool,
         result: Result<PlaylistDetail, String>,
+    },
+    ArtistLoaded {
+        request_id: u64,
+        resolved_browse_id: Option<String>,
+        result: Result<ArtistDetail, String>,
     },
     SearchLoaded {
         query: String,
@@ -182,11 +220,24 @@ pub struct PlaylistDetailState {
     pub return_to: Option<NavTab>,
 }
 
-/// Ephemeral toast notification displayed above the bottom player bar.
+/// State for the full Artist page.
+#[derive(Default)]
+pub struct ArtistPageState {
+    pub request_id: u64,
+    pub requested_name: String,
+    pub browse_id: Option<String>,
+    pub detail: Option<ArtistDetail>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub bio_expanded: bool,
+}
+
+/// Ephemeral floating toast notification displayed above the bottom player bar.
 pub struct Toast {
     pub message: String,
     pub is_error: bool,
     pub suggest_sign_in: bool,
+    pub created_at: Instant,
     pub expires_at: Instant,
 }
 
@@ -226,16 +277,19 @@ pub struct YtMusicApp {
     async_rx: mpsc::UnboundedReceiver<AsyncResult>,
 
     pub art_cache: ArtCache,
+    pub dynamic_theme: DynamicTheme,
     pub snapshot: PlaybackSnapshot,
     snapshot_pos_updated_at: Instant,
     window_minimized: Arc<AtomicBool>,
-    demo_mode: bool,
+    pub demo_mode: bool,
 
-    // Navigation & drawers
+    // Navigation & browser-style history
     pub active_tab: NavTab,
     pub discover_mode: DiscoverMode,
     pub show_karaoke_panel: bool,
     pub show_queue_drawer: bool,
+    back_stack: Vec<NavDestination>,
+    forward_stack: Vec<NavDestination>,
 
     // Account state
     pub account: Option<AccountInfo>,
@@ -263,6 +317,11 @@ pub struct YtMusicApp {
     pub playlists_loading: bool,
     pub playlists_error: Option<String>,
     pub playlist_detail: PlaylistDetailState,
+
+    // Artist page & lightweight in-memory LRU cache
+    pub artist_page: ArtistPageState,
+    artist_cache: HashMap<String, ArtistDetail>,
+    demo_artists: HashMap<String, ArtistDetail>,
 
     // Search
     pub search_query: String,
@@ -302,8 +361,6 @@ impl YtMusicApp {
         let initial_snapshot = snapshot_rx.borrow().clone();
         let window_minimized = Arc::new(AtomicBool::new(false));
 
-        // Spawn event-driven audio wake bridge so paused/idle UI wakes instantaneously
-        // when the audio engine emits a snapshot or OS media key event (suppressed while minimized).
         spawn_audio_wake_bridge(
             &rt_handle,
             snapshot_rx.clone(),
@@ -315,6 +372,11 @@ impl YtMusicApp {
         let art_cache = ArtCache::new(rt_handle.clone());
         let demo_mode = cli.demo_view.is_some();
 
+        // Prevent persisted user scroll/widget memory (app.ron) from leaking into demo or screenshot runs.
+        if demo_mode || cli.screenshot.is_some() {
+            ctx.memory_mut(|m| m.data.clear());
+        }
+
         let mut app = Self {
             rt_handle,
             client,
@@ -324,6 +386,7 @@ impl YtMusicApp {
             async_tx,
             async_rx,
             art_cache,
+            dynamic_theme: DynamicTheme::default(),
             snapshot: initial_snapshot,
             snapshot_pos_updated_at: Instant::now(),
             window_minimized,
@@ -332,6 +395,8 @@ impl YtMusicApp {
             discover_mode: DiscoverMode::Home,
             show_karaoke_panel: false,
             show_queue_drawer: false,
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
             account: None,
             session_loading: !demo_mode,
             auth_modal: AuthModalState::default(),
@@ -350,6 +415,9 @@ impl YtMusicApp {
             playlists_loading: false,
             playlists_error: None,
             playlist_detail: PlaylistDetailState::default(),
+            artist_page: ArtistPageState::default(),
+            artist_cache: HashMap::new(),
+            demo_artists: HashMap::new(),
             search_query: String::new(),
             search_filter: SearchFilter::All,
             search_results: None,
@@ -366,7 +434,7 @@ impl YtMusicApp {
         };
 
         if let Some(demo_view) = cli.demo_view {
-            app.apply_demo_seed(demo_view);
+            app.apply_demo_seed(ctx, demo_view, cli.demo_cover);
         } else {
             app.spawn_load_session(ctx);
             app.spawn_load_home(ctx, DiscoverMode::Home, false);
@@ -375,7 +443,30 @@ impl YtMusicApp {
         app
     }
 
-    fn apply_demo_seed(&mut self, view: DemoView) {
+    /// Returns the currently displayed dynamic album-art palette.
+    #[inline]
+    pub fn palette(&self) -> AlbumPalette {
+        self.dynamic_theme.current
+    }
+
+    /// True if browser-style Back navigation is available.
+    #[inline]
+    pub fn can_go_back(&self) -> bool {
+        !self.back_stack.is_empty()
+    }
+
+    /// True if browser-style Forward navigation is available.
+    #[inline]
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward_stack.is_empty()
+    }
+
+    fn apply_demo_seed(
+        &mut self,
+        ctx: &egui::Context,
+        view: DemoView,
+        cover_override: Option<DemoCover>,
+    ) {
         let seed = build_demo_seed();
         self.account = Some(seed.account);
         self.home_feed = seed.home_feed;
@@ -384,6 +475,89 @@ impl YtMusicApp {
         self.playlists = seed.playlists;
         self.search_results = Some(seed.search_results);
         self.snapshot = seed.snapshot;
+        self.demo_artists = seed.artists_by_id;
+
+        // Give each demo screen a cohesive, vivid active album cover so dynamic color
+        // adaptation shines across every view (overridable via `--demo-cover`).
+        let mut set_active_demo_track = |idx: usize, pos_ms: u64| {
+            if let Some(track) = self.snapshot.queue.get(idx).cloned() {
+                self.snapshot.duration_ms = track.duration_secs.unwrap_or(210) * 1000;
+                self.snapshot.position_ms = pos_ms;
+                self.snapshot.current_track = Some(track);
+                self.snapshot.queue_index = Some(idx);
+            }
+        };
+
+        match view {
+            DemoView::Home => {
+                self.active_tab = NavTab::Discover;
+                self.discover_mode = DiscoverMode::Home;
+                set_active_demo_track(0, 62_000); // Cobalt / Indigo
+            }
+            DemoView::Liked => {
+                self.active_tab = NavTab::LikedSongs;
+                set_active_demo_track(4, 84_000); // Shibuya Rain -> Emerald Synth
+            }
+            DemoView::Playlists => {
+                self.active_tab = NavTab::Playlists;
+                set_active_demo_track(2, 108_000); // Solaris Drift -> Warm Amber Gold
+            }
+            DemoView::Search => {
+                self.active_tab = NavTab::Search;
+                self.search_query = "Nora Vance".to_owned();
+                self.last_submitted_query = "Nora Vance".to_owned();
+                set_active_demo_track(1, 54_000); // Neon Pulse -> Neon Magenta
+            }
+            DemoView::Karaoke => {
+                self.active_tab = NavTab::Karaoke;
+                // Mid-line inside active lyric line (46_500..51_800) for Midnight Horizon
+                set_active_demo_track(0, 49_050);
+            }
+            DemoView::Artist => {
+                self.active_tab = NavTab::Artist;
+                let artist = seed.featured_artist.clone();
+                if let Some(top_song) = artist.top_songs.first().cloned() {
+                    self.snapshot.duration_ms = top_song.duration_secs.unwrap_or(240) * 1000;
+                    self.snapshot.position_ms = 76_000;
+                    self.snapshot.current_track = Some(top_song);
+                }
+                self.artist_page = ArtistPageState {
+                    request_id: 1,
+                    requested_name: artist.name.clone(),
+                    browse_id: Some(artist.browse_id.clone()),
+                    detail: Some(artist),
+                    loading: false,
+                    error: None,
+                    bio_expanded: false,
+                };
+                self.back_stack
+                    .push(NavDestination::Discover(DiscoverMode::Home));
+            }
+            DemoView::Auth => {
+                self.active_tab = NavTab::Discover;
+                self.account = None;
+                self.auth_modal.open = true;
+                self.snapshot.current_track = None;
+                self.snapshot.status = PlaybackStatus::Stopped;
+            }
+        }
+
+        if let Some(cover) = cover_override {
+            let url = cover.demo_url().to_owned();
+            if let Some(cur) = self.snapshot.current_track.as_mut() {
+                cur.thumbnail_url = Some(url.clone());
+            } else if let Some(first) = self.snapshot.queue.first().cloned() {
+                let mut t = first;
+                t.thumbnail_url = Some(url.clone());
+                self.snapshot.current_track = Some(t);
+            }
+            if let Some(idx) = self.snapshot.queue_index {
+                if let Some(qt) = self.snapshot.queue.get_mut(idx) {
+                    qt.thumbnail_url = Some(url);
+                }
+            }
+        }
+
         self.lyrics_state = LyricsUiState {
             video_id: self
                 .snapshot
@@ -403,26 +577,8 @@ impl YtMusicApp {
             .as_ref()
             .map(|t| t.video_id.clone());
 
-        match view {
-            DemoView::Home => {
-                self.active_tab = NavTab::Discover;
-                self.discover_mode = DiscoverMode::Home;
-            }
-            DemoView::Liked => {
-                self.active_tab = NavTab::LikedSongs;
-            }
-            DemoView::Playlists => {
-                self.active_tab = NavTab::Playlists;
-            }
-            DemoView::Karaoke => {
-                self.active_tab = NavTab::Karaoke;
-            }
-            DemoView::Auth => {
-                self.active_tab = NavTab::Discover;
-                self.account = None;
-                self.auth_modal.open = true;
-            }
-        }
+        // Snap dynamic palette immediately so frame 1 renders with the exact settled album palette.
+        self.sync_dynamic_theme(ctx, false);
     }
 
     /// Returns interpolated live playback position in milliseconds for smooth 30 FPS karaoke sweeps.
@@ -457,6 +613,7 @@ impl YtMusicApp {
             || self.playlists_loading
             || self.playlist_detail.loading
             || self.playlist_detail.loading_more
+            || self.artist_page.loading
             || self.search_loading
             || self.lyrics_state.loading
             || self.auth_modal.submitting
@@ -464,12 +621,305 @@ impl YtMusicApp {
     }
 
     fn show_toast(&mut self, message: impl Into<String>, is_error: bool, suggest_sign_in: bool) {
+        let now = Instant::now();
         self.toast = Some(Toast {
             message: message.into(),
             is_error,
             suggest_sign_in,
-            expires_at: Instant::now() + Duration::from_secs(4),
+            created_at: now,
+            expires_at: now + Duration::from_secs(4),
         });
+    }
+
+    /// Determines the active artwork source and updates/ticks `DynamicTheme`.
+    fn sync_dynamic_theme(&mut self, ctx: &egui::Context, minimized: bool) {
+        let theme_art_url: Option<String> = self
+            .snapshot
+            .current_track
+            .as_ref()
+            .and_then(|t| t.thumbnail_url.clone())
+            .or_else(|| match self.active_tab {
+                NavTab::Artist => self.artist_page.detail.as_ref().and_then(|d| {
+                    d.banner_url
+                        .clone()
+                        .or_else(|| d.thumbnail_url.clone())
+                }),
+                NavTab::Playlists if self.playlist_detail.browse_id.is_some() => self
+                    .playlist_detail
+                    .detail
+                    .as_ref()
+                    .and_then(|d| d.thumbnail_url.clone())
+                    .or_else(|| {
+                        self.playlist_detail
+                            .summary_fallback
+                            .as_ref()
+                            .and_then(|s| s.thumbnail_url.clone())
+                    }),
+                NavTab::LikedSongs => self
+                    .liked_songs
+                    .as_ref()
+                    .and_then(|l| l.thumbnail_url.clone()),
+                _ => None,
+            });
+
+        match theme_art_url {
+            Some(url) => {
+                if let Some(pal) = self.art_cache.ensure_palette(ctx, &url) {
+                    self.dynamic_theme
+                        .set_target(Some(&url), pal, self.demo_mode);
+                }
+            }
+            None => {
+                self.dynamic_theme
+                    .set_target(None, AlbumPalette::default_studio(), self.demo_mode);
+            }
+        }
+
+        self.dynamic_theme.tick(ctx, minimized);
+    }
+
+    // ========================================================================
+    // Browser-Style Navigation History Helpers
+    // ========================================================================
+
+    fn current_destination(&self) -> NavDestination {
+        match self.active_tab {
+            NavTab::Discover => NavDestination::Discover(self.discover_mode),
+            NavTab::LikedSongs => NavDestination::LikedSongs,
+            NavTab::Playlists => {
+                if let Some(bid) = &self.playlist_detail.browse_id {
+                    NavDestination::PlaylistDetail {
+                        browse_id: bid.clone(),
+                        summary: self.playlist_detail.summary_fallback.clone(),
+                    }
+                } else {
+                    NavDestination::Playlists
+                }
+            }
+            NavTab::Search => NavDestination::Search,
+            NavTab::Karaoke => NavDestination::Karaoke,
+            NavTab::Artist => NavDestination::Artist {
+                name: self
+                    .artist_page
+                    .detail
+                    .as_ref()
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| self.artist_page.requested_name.clone()),
+                browse_id: self
+                    .artist_page
+                    .detail
+                    .as_ref()
+                    .map(|d| d.browse_id.clone())
+                    .or_else(|| self.artist_page.browse_id.clone()),
+            },
+        }
+    }
+
+    fn navigate_to(&mut self, ctx: &egui::Context, dest: NavDestination, record_history: bool) {
+        let current = self.current_destination();
+        if current == dest {
+            return;
+        }
+        if record_history {
+            if self.back_stack.len() >= MAX_NAV_HISTORY {
+                self.back_stack.remove(0);
+            }
+            self.back_stack.push(current);
+            self.forward_stack.clear();
+        }
+        self.apply_destination(ctx, dest);
+    }
+
+    fn apply_destination(&mut self, ctx: &egui::Context, dest: NavDestination) {
+        match dest {
+            NavDestination::Discover(mode) => {
+                self.active_tab = NavTab::Discover;
+                self.discover_mode = mode;
+                self.playlist_detail.browse_id = None;
+                if !self.demo_mode {
+                    match mode {
+                        DiscoverMode::Home
+                            if self.home_feed.sections.is_empty() && !self.home_loading =>
+                        {
+                            self.spawn_load_home(ctx, DiscoverMode::Home, false);
+                        }
+                        DiscoverMode::Explore
+                            if self.explore_feed.sections.is_empty() && !self.explore_loading =>
+                        {
+                            self.spawn_load_home(ctx, DiscoverMode::Explore, false);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            NavDestination::LikedSongs => {
+                self.active_tab = NavTab::LikedSongs;
+                self.playlist_detail.browse_id = None;
+                if !self.demo_mode
+                    && self.account.is_some()
+                    && self.liked_songs.is_none()
+                    && !self.liked_loading
+                {
+                    self.spawn_load_liked(ctx, false);
+                }
+            }
+            NavDestination::Playlists => {
+                self.active_tab = NavTab::Playlists;
+                self.playlist_detail.browse_id = None;
+                if !self.demo_mode
+                    && self.account.is_some()
+                    && self.playlists.is_empty()
+                    && !self.playlists_loading
+                {
+                    self.spawn_load_playlists(ctx);
+                }
+            }
+            NavDestination::PlaylistDetail { browse_id, summary } => {
+                self.active_tab = NavTab::Playlists;
+                let same_loaded = self.playlist_detail.browse_id.as_deref()
+                    == Some(browse_id.as_str())
+                    && self.playlist_detail.detail.is_some();
+                if !same_loaded {
+                    let title = summary
+                        .as_ref()
+                        .map(|s| s.title.clone())
+                        .unwrap_or_else(|| "Playlist".to_owned());
+                    let subtitle = summary
+                        .as_ref()
+                        .map(|s| s.subtitle.clone())
+                        .unwrap_or_default();
+                    let thumb = summary.as_ref().and_then(|s| s.thumbnail_url.clone());
+
+                    self.playlist_detail = PlaylistDetailState {
+                        browse_id: Some(browse_id.clone()),
+                        summary_fallback: summary,
+                        detail: if self.demo_mode {
+                            Some(PlaylistDetail {
+                                browse_id: browse_id.clone(),
+                                title,
+                                subtitle,
+                                description: Some(
+                                    "Studio demo collection preview with full track controls."
+                                        .to_owned(),
+                                ),
+                                thumbnail_url: thumb,
+                                tracks: self
+                                    .liked_songs
+                                    .as_ref()
+                                    .map(|l| l.tracks.clone())
+                                    .unwrap_or_default(),
+                                continuation: None,
+                            })
+                        } else {
+                            None
+                        },
+                        loading: !self.demo_mode,
+                        loading_more: false,
+                        error: None,
+                        return_to: Some(NavTab::Playlists),
+                    };
+                    if !self.demo_mode {
+                        self.spawn_load_playlist_detail(ctx, browse_id, false);
+                    }
+                }
+            }
+            NavDestination::Search => {
+                self.active_tab = NavTab::Search;
+                self.playlist_detail.browse_id = None;
+                self.focus_search_input = true;
+            }
+            NavDestination::Karaoke => {
+                self.active_tab = NavTab::Karaoke;
+                self.show_karaoke_panel = false;
+                self.playlist_detail.browse_id = None;
+                self.lyrics_state.force_resync = true;
+            }
+            NavDestination::Artist { name, browse_id } => {
+                self.active_tab = NavTab::Artist;
+                self.playlist_detail.browse_id = None;
+                self.open_artist_impl(ctx, name, browse_id);
+            }
+        }
+    }
+
+    fn open_artist_impl(&mut self, ctx: &egui::Context, name: String, browse_id: Option<String>) {
+        // 1. Demo mode instant artist lookup (with synthesized fallback for any clicked artist)
+        if self.demo_mode {
+            let found = browse_id
+                .as_deref()
+                .and_then(|id| self.demo_artists.get(id).cloned())
+                .or_else(|| {
+                    let needle = name.to_ascii_lowercase();
+                    self.demo_artists
+                        .values()
+                        .find(|a| a.name.to_ascii_lowercase() == needle)
+                        .cloned()
+                })
+                .unwrap_or_else(|| self.synthesize_demo_artist(&name, browse_id.as_deref()));
+
+            self.artist_page = ArtistPageState {
+                request_id: self.artist_page.request_id.wrapping_add(1),
+                requested_name: found.name.clone(),
+                browse_id: Some(found.browse_id.clone()),
+                detail: Some(found),
+                loading: false,
+                error: None,
+                bio_expanded: false,
+            };
+            return;
+        }
+
+        // 2. Check in-memory LRU cache for instant Back/Forward & revisit feel
+        let cached = browse_id
+            .as_deref()
+            .and_then(|id| self.artist_cache.get(id).cloned())
+            .or_else(|| {
+                let key = format!("name:{}", name.to_ascii_lowercase());
+                self.artist_cache.get(&key).cloned()
+            });
+
+        if let Some(detail) = cached {
+            self.artist_page = ArtistPageState {
+                request_id: self.artist_page.request_id.wrapping_add(1),
+                requested_name: detail.name.clone(),
+                browse_id: Some(detail.browse_id.clone()),
+                detail: Some(detail),
+                loading: false,
+                error: None,
+                bio_expanded: false,
+            };
+            return;
+        }
+
+        // 3. Fetch asynchronously (smartly resolving browse_id when missing!)
+        self.spawn_load_artist(ctx, name, browse_id);
+    }
+
+    fn synthesize_demo_artist(&self, name: &str, browse_id: Option<&str>) -> ArtistDetail {
+        let fallback_tracks: Vec<Track> = self
+            .liked_songs
+            .as_ref()
+            .map(|l| l.tracks.iter().take(5).cloned().collect())
+            .unwrap_or_default();
+        ArtistDetail {
+            browse_id: browse_id.unwrap_or("UC_DEMO_ARTIST").to_owned(),
+            name: name.to_owned(),
+            description: Some(format!(
+                "{name} — studio recording artist on YouTube Music Fast demo catalog."
+            )),
+            subscribers: Some("840K subscribers · 1.6M monthly listeners".to_owned()),
+            thumbnail_url: Some(format!("demo://avatar_{name}")),
+            banner_url: Some(format!("demo://banner_{name}")),
+            top_songs: fallback_tracks,
+            top_songs_browse_id: None,
+            albums: self.playlists.iter().take(3).cloned().collect(),
+            singles: self.playlists.iter().skip(3).take(2).cloned().collect(),
+            related_artists: self
+                .search_results
+                .as_ref()
+                .map(|s| s.artists.iter().take(4).cloned().collect())
+                .unwrap_or_default(),
+        }
     }
 
     // ========================================================================
@@ -556,8 +1006,12 @@ impl YtMusicApp {
                     self.liked_songs = None;
                     self.playlists.clear();
                     match res {
-                        Ok(()) => self.show_toast("Signed out and cleared local session", false, false),
-                        Err(err) => self.show_toast(format!("Sign out warning: {err}"), true, false),
+                        Ok(()) => {
+                            self.show_toast("Signed out and cleared local session", false, false)
+                        }
+                        Err(err) => {
+                            self.show_toast(format!("Sign out warning: {err}"), true, false)
+                        }
                     }
                     self.spawn_load_home(ctx, DiscoverMode::Home, false);
                 }
@@ -650,6 +1104,42 @@ impl YtMusicApp {
                         Err(err) => self.playlist_detail.error = Some(err),
                     }
                 }
+                AsyncResult::ArtistLoaded {
+                    request_id,
+                    resolved_browse_id,
+                    result,
+                } => {
+                    if self.artist_page.request_id != request_id {
+                        continue;
+                    }
+                    self.artist_page.loading = false;
+                    if let Some(bid) = resolved_browse_id {
+                        self.artist_page.browse_id = Some(bid);
+                    }
+                    match result {
+                        Ok(detail) => {
+                            self.artist_page.error = None;
+                            if self.artist_cache.len() >= MAX_ARTIST_CACHE * 2 {
+                                self.artist_cache.clear();
+                            }
+                            if !detail.browse_id.is_empty() {
+                                self.artist_cache
+                                    .insert(detail.browse_id.clone(), detail.clone());
+                            }
+                            if !detail.name.is_empty() {
+                                self.artist_cache.insert(
+                                    format!("name:{}", detail.name.to_ascii_lowercase()),
+                                    detail.clone(),
+                                );
+                            }
+                            self.artist_page.detail = Some(detail);
+                        }
+                        Err(err) => {
+                            self.artist_page.error = Some(err.clone());
+                            self.show_toast(err, true, false);
+                        }
+                    }
+                }
                 AsyncResult::SearchLoaded {
                     query,
                     filter,
@@ -669,7 +1159,6 @@ impl YtMusicApp {
                 }
                 AsyncResult::NextQueueLoaded { video_id, result } => {
                     if let Ok(next_q) = result {
-                        // Sync track like status from `/next`
                         if let Some(like_status) = next_q.like_status {
                             self.apply_like_status_everywhere(&video_id, like_status);
                             if let Some(mut cur) = self.snapshot.current_track.clone() {
@@ -679,7 +1168,6 @@ impl YtMusicApp {
                                 }
                             }
                         }
-                        // Populate radio tracks when user played a standalone track
                         if self.pending_radio_for.as_deref() == Some(video_id.as_str()) {
                             self.pending_radio_for = None;
                             for radio_track in next_q.tracks {
@@ -705,7 +1193,6 @@ impl YtMusicApp {
                     result,
                 } => {
                     if let Err(err) = result {
-                        // Roll back optimistic rating update
                         self.apply_like_status_everywhere(&video_id, previous);
                         if let Some(mut cur) = self.snapshot.current_track.clone() {
                             if cur.video_id == video_id {
@@ -892,6 +1379,46 @@ impl YtMusicApp {
         });
     }
 
+    fn spawn_load_artist(&mut self, ctx: &egui::Context, name: String, browse_id: Option<String>) {
+        self.artist_page.request_id = self.artist_page.request_id.wrapping_add(1);
+        let request_id = self.artist_page.request_id;
+        self.artist_page.requested_name = name.clone();
+        self.artist_page.browse_id = browse_id.clone();
+        self.artist_page.detail = None;
+        self.artist_page.loading = true;
+        self.artist_page.error = None;
+        self.artist_page.bio_expanded = false;
+
+        let client = self.client.clone();
+        let tx = self.async_tx.clone();
+        let ctx = ctx.clone();
+        self.rt_handle.spawn(async move {
+            let resolved = match browse_id {
+                Some(id) if !id.trim().is_empty() => Ok(id),
+                _ => match client.resolve_artist_browse_id(&name).await {
+                    Ok(Some(id)) => Ok(id),
+                    Ok(None) => Err(format!("Could not find an artist page for \"{name}\".")),
+                    Err(err) => Err(err.to_string()),
+                },
+            };
+
+            let (resolved_browse_id, result) = match resolved {
+                Ok(id) => {
+                    let res = client.get_artist(&id).await.map_err(|e| e.to_string());
+                    (Some(id), res)
+                }
+                Err(err) => (None, Err(err)),
+            };
+
+            let _ = tx.send(AsyncResult::ArtistLoaded {
+                request_id,
+                resolved_browse_id,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
     fn spawn_search(&mut self, ctx: &egui::Context, query: String, filter: SearchFilter) {
         let trimmed = query.trim().to_owned();
         if trimmed.is_empty() {
@@ -983,62 +1510,35 @@ impl YtMusicApp {
         for action in actions {
             match action {
                 UiAction::Navigate(tab) => {
-                    self.active_tab = tab;
-                    if tab == NavTab::Karaoke {
-                        self.show_karaoke_panel = false;
+                    let dest = match tab {
+                        NavTab::Discover => NavDestination::Discover(self.discover_mode),
+                        NavTab::LikedSongs => NavDestination::LikedSongs,
+                        NavTab::Playlists => NavDestination::Playlists,
+                        NavTab::Search => NavDestination::Search,
+                        NavTab::Karaoke => NavDestination::Karaoke,
+                        NavTab::Artist => NavDestination::Artist {
+                            name: self.artist_page.requested_name.clone(),
+                            browse_id: self.artist_page.browse_id.clone(),
+                        },
+                    };
+                    self.navigate_to(ctx, dest, true);
+                }
+                UiAction::NavBack => {
+                    if let Some(prev) = self.back_stack.pop() {
+                        let current = self.current_destination();
+                        self.forward_stack.push(current);
+                        self.apply_destination(ctx, prev);
                     }
-                    if tab != NavTab::Playlists {
-                        // Preserve playlist detail only when staying in Playlists
-                        self.playlist_detail.browse_id = None;
-                    }
-                    if !self.demo_mode {
-                        match tab {
-                            NavTab::Discover => {
-                                if self.home_feed.sections.is_empty() && !self.home_loading {
-                                    self.spawn_load_home(ctx, DiscoverMode::Home, false);
-                                }
-                            }
-                            NavTab::LikedSongs => {
-                                if self.account.is_some()
-                                    && self.liked_songs.is_none()
-                                    && !self.liked_loading
-                                {
-                                    self.spawn_load_liked(ctx, false);
-                                }
-                            }
-                            NavTab::Playlists => {
-                                if self.account.is_some()
-                                    && self.playlists.is_empty()
-                                    && !self.playlists_loading
-                                {
-                                    self.spawn_load_playlists(ctx);
-                                }
-                            }
-                            NavTab::Search => {
-                                self.focus_search_input = true;
-                            }
-                            NavTab::Karaoke => {}
-                        }
+                }
+                UiAction::NavForward => {
+                    if let Some(next) = self.forward_stack.pop() {
+                        let current = self.current_destination();
+                        self.back_stack.push(current);
+                        self.apply_destination(ctx, next);
                     }
                 }
                 UiAction::SwitchDiscover(mode) => {
-                    self.discover_mode = mode;
-                    if !self.demo_mode {
-                        match mode {
-                            DiscoverMode::Home
-                                if self.home_feed.sections.is_empty() && !self.home_loading =>
-                            {
-                                self.spawn_load_home(ctx, DiscoverMode::Home, false);
-                            }
-                            DiscoverMode::Explore
-                                if self.explore_feed.sections.is_empty()
-                                    && !self.explore_loading =>
-                            {
-                                self.spawn_load_home(ctx, DiscoverMode::Explore, false);
-                            }
-                            _ => {}
-                        }
-                    }
+                    self.navigate_to(ctx, NavDestination::Discover(mode), true);
                 }
                 UiAction::RefreshDiscover => {
                     if !self.demo_mode {
@@ -1067,43 +1567,28 @@ impl YtMusicApp {
                 }
                 UiAction::OpenPlaylist { summary, return_to } => {
                     let browse_id = summary.browse_id.clone();
-                    self.active_tab = NavTab::Playlists;
-                    self.playlist_detail = PlaylistDetailState {
-                        browse_id: Some(browse_id.clone()),
-                        summary_fallback: Some(summary.clone()),
-                        detail: if self.demo_mode {
-                            Some(PlaylistDetail {
-                                browse_id: browse_id.clone(),
-                                title: summary.title.clone(),
-                                subtitle: summary.subtitle.clone(),
-                                description: Some(
-                                    "Studio demo playlist preview with full track controls."
-                                        .to_owned(),
-                                ),
-                                thumbnail_url: summary.thumbnail_url.clone(),
-                                tracks: self
-                                    .liked_songs
-                                    .as_ref()
-                                    .map(|l| l.tracks.clone())
-                                    .unwrap_or_default(),
-                                continuation: None,
-                            })
-                        } else {
-                            None
+                    self.navigate_to(
+                        ctx,
+                        NavDestination::PlaylistDetail {
+                            browse_id,
+                            summary: Some(summary),
                         },
-                        loading: !self.demo_mode,
-                        loading_more: false,
-                        error: None,
-                        return_to: Some(return_to),
-                    };
-                    if !self.demo_mode {
-                        self.spawn_load_playlist_detail(ctx, browse_id, false);
-                    }
+                        true,
+                    );
+                    self.playlist_detail.return_to = Some(return_to);
                 }
                 UiAction::ClosePlaylistDetail => {
-                    let dest = self.playlist_detail.return_to.unwrap_or(NavTab::Playlists);
-                    self.playlist_detail = PlaylistDetailState::default();
-                    self.active_tab = dest;
+                    if self.can_go_back() {
+                        if let Some(prev) = self.back_stack.pop() {
+                            let current = self.current_destination();
+                            self.forward_stack.push(current);
+                            self.apply_destination(ctx, prev);
+                        }
+                    } else {
+                        let dest = self.playlist_detail.return_to.unwrap_or(NavTab::Playlists);
+                        self.playlist_detail = PlaylistDetailState::default();
+                        self.active_tab = dest;
+                    }
                 }
                 UiAction::LoadMorePlaylistDetail => {
                     if !self.demo_mode {
@@ -1111,6 +1596,30 @@ impl YtMusicApp {
                             self.spawn_load_playlist_detail(ctx, id, true);
                         }
                     }
+                }
+                UiAction::OpenArtist { name, browse_id } => {
+                    let trimmed = name.trim().to_owned();
+                    if trimmed.is_empty() && browse_id.is_none() {
+                        continue;
+                    }
+                    self.navigate_to(
+                        ctx,
+                        NavDestination::Artist {
+                            name: trimmed,
+                            browse_id,
+                        },
+                        true,
+                    );
+                }
+                UiAction::RetryArtist => {
+                    let name = self.artist_page.requested_name.clone();
+                    let bid = self.artist_page.browse_id.clone();
+                    if !self.demo_mode {
+                        self.spawn_load_artist(ctx, name, bid);
+                    }
+                }
+                UiAction::ToggleArtistBio => {
+                    self.artist_page.bio_expanded = !self.artist_page.bio_expanded;
                 }
                 UiAction::SubmitSearch => {
                     if !self.demo_mode {
@@ -1149,8 +1658,6 @@ impl YtMusicApp {
                 }
                 UiAction::PlayTrackWithRadio(track) => {
                     self.pending_radio_for = Some(track.video_id.clone());
-                    // Force track enrichment even if re-playing the currently loaded video_id
-                    // so radio tracks from `/next` are always fetched and enqueued.
                     self.last_enriched_track_id = None;
                     if self.demo_mode {
                         self.snapshot.current_track = Some(track.clone());
@@ -1353,7 +1860,7 @@ impl YtMusicApp {
                 }
                 UiAction::ToggleKaraokePanel => {
                     if self.active_tab == NavTab::Karaoke {
-                        self.active_tab = NavTab::Discover;
+                        self.navigate_to(ctx, NavDestination::Discover(self.discover_mode), true);
                     } else {
                         self.show_karaoke_panel = !self.show_karaoke_panel;
                         if self.show_karaoke_panel {
@@ -1364,8 +1871,7 @@ impl YtMusicApp {
                 }
                 UiAction::OpenFullKaraoke => {
                     self.show_karaoke_panel = false;
-                    self.active_tab = NavTab::Karaoke;
-                    self.lyrics_state.force_resync = true;
+                    self.navigate_to(ctx, NavDestination::Karaoke, true);
                 }
                 UiAction::ToggleQueueDrawer => {
                     self.show_queue_drawer = !self.show_queue_drawer;
@@ -1403,6 +1909,11 @@ impl YtMusicApp {
         }
         if let Some(detail) = &self.playlist_detail.detail {
             if let Some(t) = detail.tracks.iter().find(|t| t.video_id == video_id) {
+                return Some(t.like_status);
+            }
+        }
+        if let Some(artist) = &self.artist_page.detail {
+            if let Some(t) = artist.top_songs.iter().find(|t| t.video_id == video_id) {
                 return Some(t.like_status);
             }
         }
@@ -1458,6 +1969,20 @@ impl YtMusicApp {
                 }
             }
         }
+        if let Some(artist) = self.artist_page.detail.as_mut() {
+            for t in &mut artist.top_songs {
+                if t.video_id == video_id {
+                    t.like_status = status;
+                }
+            }
+        }
+        for artist in self.artist_cache.values_mut() {
+            for t in &mut artist.top_songs {
+                if t.video_id == video_id {
+                    t.like_status = status;
+                }
+            }
+        }
         for section in self
             .home_feed
             .sections
@@ -1491,12 +2016,41 @@ impl YtMusicApp {
     // ========================================================================
 
     fn handle_keyboard_shortcuts(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        // Mouse Back / Forward side buttons work anywhere outside modal
+        if !self.auth_modal.open {
+            ctx.input(|i| {
+                if i.pointer.button_clicked(PointerButton::Extra1) && self.can_go_back() {
+                    actions.push(UiAction::NavBack);
+                }
+                if i.pointer.button_clicked(PointerButton::Extra2) && self.can_go_forward() {
+                    actions.push(UiAction::NavForward);
+                }
+            });
+        }
+
         // Ctrl+F focuses Search from anywhere (unless auth modal is open).
         if !self.auth_modal.open
             && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F))
         {
             actions.push(UiAction::Navigate(NavTab::Search));
             return;
+        }
+
+        // Alt+Left / Alt+Right browser-style navigation history
+        if !self.auth_modal.open {
+            let mut nav_consumed = false;
+            ctx.input(|i| {
+                if i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft) {
+                    actions.push(UiAction::NavBack);
+                    nav_consumed = true;
+                } else if i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight) {
+                    actions.push(UiAction::NavForward);
+                    nav_consumed = true;
+                }
+            });
+            if nav_consumed {
+                return;
+            }
         }
 
         if self.auth_modal.open {
@@ -1518,10 +2072,10 @@ impl YtMusicApp {
             if i.key_pressed(egui::Key::Space) {
                 actions.push(UiAction::TogglePlayPause);
             }
-            if i.key_pressed(egui::Key::ArrowLeft) {
+            if !i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft) {
                 actions.push(UiAction::SeekMs(pos.saturating_sub(5_000)));
             }
-            if i.key_pressed(egui::Key::ArrowRight) {
+            if !i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight) {
                 let target = pos.saturating_add(5_000);
                 let clamped = if dur > 0 { target.min(dur) } else { target };
                 actions.push(UiAction::SeekMs(clamped));
@@ -1545,28 +2099,35 @@ impl YtMusicApp {
         let Some(toast) = &self.toast else {
             return;
         };
-        if Instant::now() >= toast.expires_at {
+        let now = Instant::now();
+        if now >= toast.expires_at {
             self.toast = None;
             return;
         }
 
+        let palette = self.palette();
         let border = if toast.is_error {
             theme::DANGER
         } else {
-            theme::BORDER_STRONG
+            palette.primary
         };
         let msg = toast.message.clone();
         let suggest_sign_in = toast.suggest_sign_in;
+        let enter_t = (toast.created_at.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+        let slide_y = (1.0 - enter_t) * 14.0;
 
         egui::Area::new(egui::Id::new("toast_overlay"))
-            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -(theme::PLAYER_BAR_HEIGHT + 16.0)))
+            .anchor(
+                Align2::RIGHT_BOTTOM,
+                Vec2::new(-20.0, -(theme::PLAYER_BAR_HEIGHT + 16.0) + slide_y),
+            )
             .order(egui::Order::Foreground)
             .fade_in(false)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(theme::BG_ELEVATED)
-                    .stroke(Stroke::new(1.0_f32, border))
-                    .corner_radius(CornerRadius::same(10))
+                    .fill(palette.bg_hover)
+                    .stroke(Stroke::new(1.2_f32, border))
+                    .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1577,10 +2138,24 @@ impl YtMusicApp {
                             );
                             if suggest_sign_in {
                                 ui.add_space(6.0);
-                                if theme::accent_pill_button(ui, "Sign in").clicked() {
+                                if theme::accent_pill_button(ui, &palette, "Sign in").clicked() {
                                     actions.push(UiAction::OpenAuthModal);
                                     actions.push(UiAction::DismissToast);
                                 }
+                            }
+                            if icons::icon_button(
+                                ui,
+                                Icon::Close,
+                                22.0,
+                                10.5,
+                                theme::TEXT_MUTED,
+                                theme::TEXT_PRIMARY,
+                                None,
+                                "Dismiss",
+                            )
+                            .clicked()
+                            {
+                                actions.push(UiAction::DismissToast);
                             }
                         });
                     });
@@ -1595,7 +2170,6 @@ impl YtMusicApp {
             return;
         }
 
-        // Check for incoming Screenshot event first.
         let mut captured_image = None;
         ctx.input(|i| {
             for ev in &i.events {
@@ -1659,28 +2233,40 @@ impl YtMusicApp {
             return;
         }
 
-        // Minimized window -> ZERO scheduled repaints (0% GPU / 0% UI CPU while gaming!).
+        // Minimized window -> ZERO scheduled repaints (0.00% GPU / 0.00% UI CPU while gaming!).
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if minimized {
+            return;
+        }
+
+        // Smooth 400ms album-art palette crossfade ONLY while transitioning (0 extra repaints once settled).
+        if self.dynamic_theme.is_transitioning() {
+            ctx.request_repaint_after(Duration::from_millis(16));
             return;
         }
 
         let is_playing = matches!(self.snapshot.status, PlaybackStatus::Playing);
         let is_buffering = matches!(self.snapshot.status, PlaybackStatus::Buffering);
         let karaoke_visible = self.active_tab == NavTab::Karaoke || self.show_karaoke_panel;
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
 
         if is_playing && karaoke_visible && !self.demo_mode {
             ctx.request_repaint_after(Duration::from_millis(33));
+        } else if is_playing && focused && !self.demo_mode {
+            // Smooth ~15 FPS equalizer bars & playback clock when actively viewing the app.
+            ctx.request_repaint_after(Duration::from_millis(66));
         } else if (is_playing && !self.demo_mode) || is_buffering || self.has_active_spinner() {
+            // Unfocused (e.g. visible on 2nd monitor during CS2) or loading -> light 4 FPS cap.
             ctx.request_repaint_after(Duration::from_millis(250));
         } else if let Some(toast) = &self.toast {
             let now = Instant::now();
-            if toast.expires_at > now {
+            if toast.created_at.elapsed() < Duration::from_millis(180) {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            } else if toast.expires_at > now {
                 ctx.request_repaint_after(toast.expires_at - now);
             }
         }
-        // When Paused / Stopped and idle: NO scheduled repaint at all.
-        // Background Tokio tasks and the audio wake bridge call `ctx.request_repaint()` on demand.
+        // When Paused / Stopped & theme settled: NO scheduled repaint at all (0.00% idle CPU!).
     }
 }
 
@@ -1692,6 +2278,7 @@ impl eframe::App for YtMusicApp {
         self.sync_audio_state(ctx);
         self.drain_async_results(ctx);
         self.art_cache.poll(ctx);
+        self.sync_dynamic_theme(ctx, minimized);
 
         let mut actions = Vec::new();
         self.handle_keyboard_shortcuts(ctx, &mut actions);
@@ -1709,15 +2296,20 @@ impl eframe::App for YtMusicApp {
             views::lyrics::render_side_panel(self, ctx, &mut actions);
         }
 
-        // 4. Primary content canvas
+        // 4. Primary content canvas with album-art-matched ambient wash
+        let palette = self.palette();
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(theme::BG_CANVAS).inner_margin(Margin::ZERO))
-            .show(ctx, |ui| match self.active_tab {
-                NavTab::Discover => views::home::render(self, ui, &mut actions),
-                NavTab::LikedSongs => views::liked::render(self, ui, &mut actions),
-                NavTab::Playlists => views::playlists::render(self, ui, &mut actions),
-                NavTab::Search => views::search::render(self, ui, &mut actions),
-                NavTab::Karaoke => views::lyrics::render_full(self, ui, &mut actions),
+            .frame(Frame::new().fill(palette.bg_canvas).inner_margin(Margin::ZERO))
+            .show(ctx, |ui| {
+                theme::paint_canvas_ambient_wash(ui.painter(), ui.max_rect(), &palette);
+                match self.active_tab {
+                    NavTab::Discover => views::home::render(self, ui, &mut actions),
+                    NavTab::LikedSongs => views::liked::render(self, ui, &mut actions),
+                    NavTab::Playlists => views::playlists::render(self, ui, &mut actions),
+                    NavTab::Search => views::search::render(self, ui, &mut actions),
+                    NavTab::Karaoke => views::lyrics::render_full(self, ui, &mut actions),
+                    NavTab::Artist => views::artist::render(self, ui, &mut actions),
+                }
             });
 
         // 5. Auth modal overlay (if open)
@@ -1736,6 +2328,10 @@ impl eframe::App for YtMusicApp {
 
         // 9. CS2-safe repaint scheduler
         self.schedule_repaint(ctx);
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        !self.demo_mode && self.screenshot.path.is_none()
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1765,7 +2361,6 @@ fn spawn_audio_wake_bridge(
                 }
                 res = event_rx.recv() => {
                     match res {
-                        // Snapshots are already delivered via `snapshot_rx`; avoid duplicate wakes.
                         Ok(AudioEvent::Snapshot(_)) => {}
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
                             if !window_minimized.load(Ordering::Relaxed) {

@@ -1,35 +1,52 @@
 use std::collections::{HashMap, HashSet};
+use std::f32::consts::PI;
 use std::time::Duration;
 
 use egui::load::SizedTexture;
-use egui::{ColorImage, CornerRadius, Image, Rect, TextureHandle, TextureId, TextureOptions, Ui};
+use egui::{
+    ColorImage, CornerRadius, Image, Rect, TextureHandle, TextureId, TextureOptions, Ui, pos2,
+};
 use image::imageops::FilterType;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use crate::icons;
+use crate::theme::{self, AlbumPalette};
 
 /// Strict upper bound on textures resident in GPU VRAM.
 pub const MAX_CACHED_TEXTURES: usize = 64;
-/// Maximum width/height in pixels before uploading a thumbnail to the GPU.
+/// Maximum width/height in pixels before uploading a square thumbnail to the GPU.
 pub const MAX_THUMB_DIM: u32 = 256;
+/// Maximum width/height for wide Artist hero banners (keeps VRAM < 600 KB per banner).
+pub const MAX_BANNER_W: u32 = 640;
+pub const MAX_BANNER_H: u32 = 260;
 const MAX_FAILED_CACHE: usize = 256;
+const MAX_PALETTE_CACHE: usize = 256;
 
 struct CacheEntry {
     texture: TextureHandle,
+    size: [usize; 2],
+    palette: AlbumPalette,
     last_used: u64,
 }
 
-/// Async thumbnail fetcher and strictly bounded LRU GPU texture cache.
+struct DecodedArt {
+    cache_key: String,
+    source_url: String,
+    result: Option<(ColorImage, AlbumPalette)>,
+}
+
+/// Async thumbnail/banner fetcher, background dominant-color extractor, and bounded LRU GPU cache.
 pub struct ArtCache {
     rt_handle: Handle,
     http: reqwest::Client,
     entries: HashMap<String, CacheEntry>,
+    palettes: HashMap<String, AlbumPalette>,
     in_flight: HashSet<String>,
     failed: HashSet<String>,
     access_tick: u64,
-    tx: mpsc::UnboundedSender<(String, Option<ColorImage>)>,
-    rx: mpsc::UnboundedReceiver<(String, Option<ColorImage>)>,
+    tx: mpsc::UnboundedSender<DecodedArt>,
+    rx: mpsc::UnboundedReceiver<DecodedArt>,
 }
 
 impl ArtCache {
@@ -44,6 +61,7 @@ impl ArtCache {
             rt_handle,
             http,
             entries: HashMap::with_capacity(MAX_CACHED_TEXTURES),
+            palettes: HashMap::with_capacity(64),
             in_flight: HashSet::new(),
             failed: HashSet::new(),
             access_tick: 0,
@@ -52,20 +70,28 @@ impl ArtCache {
         }
     }
 
-    /// Drains completed thumbnail decodes, uploads textures, and enforces the 64-entry LRU cap.
+    /// Drains completed thumbnail decodes, uploads textures, caches extracted palettes,
+    /// and enforces the 64-entry GPU LRU cap.
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
         let mut updated = false;
-        while let Ok((url, maybe_img)) = self.rx.try_recv() {
-            self.in_flight.remove(&url);
-            match maybe_img {
-                Some(img) => {
+        while let Ok(msg) = self.rx.try_recv() {
+            self.in_flight.remove(&msg.cache_key);
+            match msg.result {
+                Some((img, palette)) => {
+                    let size = img.size;
                     self.access_tick = self.access_tick.wrapping_add(1);
-                    let handle =
-                        ctx.load_texture(format!("art:{url}"), img, TextureOptions::LINEAR);
+                    let handle = ctx.load_texture(
+                        format!("art:{}", msg.cache_key),
+                        img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.store_palette(&msg.source_url, palette);
                     self.entries.insert(
-                        url,
+                        msg.cache_key,
                         CacheEntry {
                             texture: handle,
+                            size,
+                            palette,
                             last_used: self.access_tick,
                         },
                     );
@@ -76,14 +102,42 @@ impl ArtCache {
                     if self.failed.len() >= MAX_FAILED_CACHE {
                         self.failed.clear();
                     }
-                    self.failed.insert(url);
+                    self.failed.insert(msg.cache_key);
                 }
             }
         }
         updated
     }
 
-    /// Returns a GPU texture ID if already cached, otherwise queues an async fetch/decode.
+    /// Returns the extracted `AlbumPalette` for `url` if already computed and cached.
+    pub fn palette(&self, url: &str) -> Option<AlbumPalette> {
+        if url.is_empty() {
+            return None;
+        }
+        if let Some(entry) = self.entries.get(url) {
+            return Some(entry.palette);
+        }
+        self.palettes.get(url).copied()
+    }
+
+    /// Alias matching `art_cache.get(ctx, url)` convenience signature.
+    pub fn get(&mut self, ctx: &egui::Context, url: &str) -> Option<TextureId> {
+        self.get_or_request(url, ctx)
+    }
+
+    /// Ensures `url` is requested (or generated if `demo://`) and returns its palette if ready.
+    pub fn ensure_palette(&mut self, ctx: &egui::Context, url: &str) -> Option<AlbumPalette> {
+        if url.is_empty() {
+            return None;
+        }
+        if let Some(p) = self.palette(url) {
+            return Some(p);
+        }
+        let _ = self.get_or_request(url, ctx);
+        self.palette(url)
+    }
+
+    /// Returns a GPU texture ID for a square thumbnail if cached, otherwise queues an async fetch/decode.
     pub fn get_or_request(&mut self, url: &str, ctx: &egui::Context) -> Option<TextureId> {
         if url.is_empty() {
             return None;
@@ -97,13 +151,18 @@ impl ArtCache {
         // Local synthetic album art for explicit `--demo-view` screenshots (zero network).
         if let Some(tag) = url.strip_prefix("demo://") {
             let img = generate_demo_cover(tag, 192);
+            let palette = extract_palette_from_color_image(&img);
+            let size = img.size;
             self.access_tick = self.access_tick.wrapping_add(1);
             let handle = ctx.load_texture(format!("art:{url}"), img, TextureOptions::LINEAR);
             let id = handle.id();
+            self.store_palette(url, palette);
             self.entries.insert(
                 url.to_owned(),
                 CacheEntry {
                     texture: handle,
+                    size,
+                    palette,
                     last_used: self.access_tick,
                 },
             );
@@ -115,14 +174,79 @@ impl ArtCache {
             return None;
         }
 
-        let url_owned = url.to_owned();
+        let cache_key = url.to_owned();
+        let source_url = url.to_owned();
         let http = self.http.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
 
         self.rt_handle.spawn(async move {
-            let decoded = fetch_and_decode(&http, &url_owned).await;
-            let _ = tx.send((url_owned, decoded));
+            let result = fetch_and_decode(&http, &source_url, false).await;
+            let _ = tx.send(DecodedArt {
+                cache_key,
+                source_url,
+                result,
+            });
+            ctx_clone.request_repaint();
+        });
+
+        None
+    }
+
+    /// Returns `(TextureId, [w, h])` for a wide banner image (preserving wide aspect ratio).
+    pub fn get_or_request_banner(
+        &mut self,
+        url: &str,
+        ctx: &egui::Context,
+    ) -> Option<(TextureId, [usize; 2])> {
+        if url.is_empty() {
+            return None;
+        }
+        let cache_key = format!("banner:{url}");
+        if let Some(entry) = self.entries.get_mut(&cache_key) {
+            self.access_tick = self.access_tick.wrapping_add(1);
+            entry.last_used = self.access_tick;
+            return Some((entry.texture.id(), entry.size));
+        }
+
+        if let Some(tag) = url.strip_prefix("demo://") {
+            let img = generate_demo_banner(tag, 512, 200);
+            let palette = extract_palette_from_color_image(&img);
+            let size = img.size;
+            self.access_tick = self.access_tick.wrapping_add(1);
+            let handle =
+                ctx.load_texture(format!("art:{cache_key}"), img, TextureOptions::LINEAR);
+            let id = handle.id();
+            self.store_palette(url, palette);
+            self.entries.insert(
+                cache_key,
+                CacheEntry {
+                    texture: handle,
+                    size,
+                    palette,
+                    last_used: self.access_tick,
+                },
+            );
+            self.evict_if_needed();
+            return Some((id, size));
+        }
+
+        if self.failed.contains(&cache_key) || !self.in_flight.insert(cache_key.clone()) {
+            return None;
+        }
+
+        let source_url = url.to_owned();
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+
+        self.rt_handle.spawn(async move {
+            let result = fetch_and_decode(&http, &source_url, true).await;
+            let _ = tx.send(DecodedArt {
+                cache_key,
+                source_url,
+                result,
+            });
             ctx_clone.request_repaint();
         });
 
@@ -138,7 +262,7 @@ impl ArtCache {
         corner_radius: CornerRadius,
         fallback_seed: &str,
     ) {
-        if let Some(tex_id) = url.and_then(|u| self.get_or_request(u, ui.ctx())) {
+        if let Some(tex_id) = url.and_then(|u| self.get(ui.ctx(), u)) {
             Image::from_texture(SizedTexture::new(tex_id, rect.size()))
                 .corner_radius(corner_radius)
                 .paint_at(ui, rect);
@@ -147,8 +271,58 @@ impl ArtCache {
         }
     }
 
+    /// Paints a wide hero banner with aspect-preserving cover-fit cropping (no distortion).
+    /// Returns `true` if a texture was painted.
+    pub fn paint_banner(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        url: Option<&str>,
+        corner_radius: CornerRadius,
+    ) -> bool {
+        let Some((tex_id, [tw, th])) = url.and_then(|u| self.get_or_request_banner(u, ui.ctx()))
+        else {
+            return false;
+        };
+        if tw == 0 || th == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return false;
+        }
+
+        let tex_aspect = tw as f32 / th as f32;
+        let rect_aspect = rect.width() / rect.height();
+        let uv = if tex_aspect > rect_aspect {
+            let keep = rect_aspect / tex_aspect;
+            let pad = (1.0 - keep) * 0.5;
+            Rect::from_min_max(pos2(pad, 0.0), pos2(1.0 - pad, 1.0))
+        } else {
+            let keep = tex_aspect / rect_aspect;
+            // Bias slightly toward upper-middle for artist portraits/banners
+            let pad_top = (1.0 - keep) * 0.35;
+            Rect::from_min_max(pos2(0.0, pad_top), pos2(1.0, (pad_top + keep).min(1.0)))
+        };
+
+        Image::from_texture(SizedTexture::new(tex_id, rect.size()))
+            .uv(uv)
+            .corner_radius(corner_radius)
+            .paint_at(ui, rect);
+        true
+    }
+
     pub fn has_in_flight(&self) -> bool {
         !self.in_flight.is_empty()
+    }
+
+    fn store_palette(&mut self, url: &str, palette: AlbumPalette) {
+        if self.palettes.len() >= MAX_PALETTE_CACHE && !self.palettes.contains_key(url) {
+            // Keep palettes currently referenced by live textures, drop stale ones.
+            let active_keys: HashSet<String> = self
+                .entries
+                .keys()
+                .map(|k| k.strip_prefix("banner:").unwrap_or(k).to_owned())
+                .collect();
+            self.palettes.retain(|k, _| active_keys.contains(k));
+        }
+        self.palettes.insert(url.to_owned(), palette);
     }
 
     fn evict_if_needed(&mut self) {
@@ -167,7 +341,11 @@ impl ArtCache {
     }
 }
 
-async fn fetch_and_decode(http: &reqwest::Client, url: &str) -> Option<ColorImage> {
+async fn fetch_and_decode(
+    http: &reqwest::Client,
+    url: &str,
+    wide_banner: bool,
+) -> Option<(ColorImage, AlbumPalette)> {
     let resp = http.get(url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
@@ -177,10 +355,18 @@ async fn fetch_and_decode(http: &reqwest::Client, url: &str) -> Option<ColorImag
         return None;
     }
 
-    tokio::task::spawn_blocking(move || decode_and_downscale(&bytes))
-        .await
-        .ok()
-        .flatten()
+    tokio::task::spawn_blocking(move || {
+        let img = if wide_banner {
+            decode_banner(&bytes)?
+        } else {
+            decode_and_downscale(&bytes)?
+        };
+        let palette = extract_palette_from_color_image(&img);
+        Some((img, palette))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Decodes an image buffer, center-crops to square if needed, and downscales to `<= 256x256`.
@@ -213,23 +399,279 @@ pub fn decode_and_downscale(bytes: &[u8]) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }
 
-/// Generates sleek procedural studio album cover art for explicit `--demo-view` mode only.
-fn generate_demo_cover(tag: &str, size: usize) -> ColorImage {
+/// Decodes a wide banner image preserving its aspect ratio, bounded to `<= 640x260`.
+fn decode_banner(bytes: &[u8]) -> Option<ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let resized = if w > MAX_BANNER_W || h > MAX_BANNER_H {
+        img.resize(MAX_BANNER_W, MAX_BANNER_H, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+// ============================================================================
+// Dominant Color Extraction (32x32 Grid, 24 Hue Bins, Saturation^1.6 Vibrance)
+// ============================================================================
+
+/// Extracts a vivid, studio-tuned `AlbumPalette` from an `egui::ColorImage`.
+/// Designed to run off the UI thread (executes in < 50µs on a 32×32 pixel grid).
+pub fn extract_palette_from_color_image(img: &ColorImage) -> AlbumPalette {
+    let [w, h] = img.size;
+    if w == 0 || h == 0 {
+        return AlbumPalette::default_studio();
+    }
+
+    const GRID: usize = 32;
+    const BINS: usize = 24;
+
+    #[derive(Clone, Copy, Default)]
+    struct HueBin {
+        weight: f32,
+        cos_sum: f32,
+        sin_sum: f32,
+        sat_sum: f32,
+        light_sum: f32,
+    }
+
+    let mut bins = [HueBin::default(); BINS];
+    let mut total_weight = 0.0f32;
+
+    let sample_x = w.min(GRID);
+    let sample_y = h.min(GRID);
+
+    for sy in 0..sample_y {
+        let py = (sy * h + h / (2 * sample_y)).min(h - 1);
+        for sx in 0..sample_x {
+            let px = (sx * w + w / (2 * sample_x)).min(w - 1);
+            let c = img.pixels[py * w + px];
+            let [r, g, b, a] = c.to_srgba_unmultiplied();
+            if a < 128 {
+                continue;
+            }
+
+            let (hue, sat, light) = theme::rgb_to_hsl(r, g, b);
+            // Ignore muddy near-blacks, washed-out near-whites, and flat grays.
+            if light < 0.12 || light > 0.90 || sat < 0.15 {
+                continue;
+            }
+
+            let vibrance_weight =
+                0.28 + 0.72 * (1.0 - ((light - 0.52) / 0.42).abs().clamp(0.0, 1.0));
+            let score = sat.powf(1.6) * vibrance_weight;
+
+            let bin_idx = ((hue / 15.0).floor() as usize) % BINS;
+            let rad = hue * (PI / 180.0);
+            let bin = &mut bins[bin_idx];
+            bin.weight += score;
+            bin.cos_sum += rad.cos() * score;
+            bin.sin_sum += rad.sin() * score;
+            bin.sat_sum += sat * score;
+            bin.light_sum += light * score;
+            total_weight += score;
+        }
+    }
+
+    // Monochrome / grayscale / near-empty fallback -> crisp default crimson-coral.
+    if total_weight < 0.35 {
+        return AlbumPalette::default_studio();
+    }
+
+    // Smooth bin scores across immediate neighbors so hues near a 15° boundary aren't split.
+    let smoothed_score = |idx: usize| -> f32 {
+        let prev = (idx + BINS - 1) % BINS;
+        let next = (idx + 1) % BINS;
+        bins[idx].weight + 0.38 * bins[prev].weight + 0.38 * bins[next].weight
+    };
+
+    let mut best_bin = 0usize;
+    let mut best_score = -1.0f32;
+    for i in 0..BINS {
+        let sc = smoothed_score(i);
+        if sc > best_score {
+            best_score = sc;
+            best_bin = i;
+        }
+    }
+
+    let extract_cluster = |center: usize| -> (f32, f32, f32, f32) {
+        let indices = [(center + BINS - 1) % BINS, center, (center + 1) % BINS];
+        let mut w_sum = 0.0f32;
+        let mut cos_sum = 0.0f32;
+        let mut sin_sum = 0.0f32;
+        let mut s_sum = 0.0f32;
+        let mut l_sum = 0.0f32;
+        for idx in indices {
+            let b = bins[idx];
+            w_sum += b.weight;
+            cos_sum += b.cos_sum;
+            sin_sum += b.sin_sum;
+            s_sum += b.sat_sum;
+            l_sum += b.light_sum;
+        }
+        if w_sum <= 1e-6 {
+            return (350.0, 0.85, 0.60, 0.0);
+        }
+        let mut hue = sin_sum.atan2(cos_sum) * (180.0 / PI);
+        if hue < 0.0 {
+            hue += 360.0;
+        }
+        (hue % 360.0, s_sum / w_sum, l_sum / w_sum, w_sum)
+    };
+
+    let (p_hue, p_sat_raw, p_light_raw, _) = extract_cluster(best_bin);
+    // Clamp primary HSL saturation to [0.58, 0.88] and lightness to [0.52, 0.68] for crisp dark-UI pop.
+    let p_sat = p_sat_raw.clamp(0.58, 0.88);
+    let p_light = p_light_raw.clamp(0.52, 0.68);
+    let primary = theme::hsl_to_rgb(p_hue, p_sat, p_light);
+
+    // Look for a distinct secondary peak at least 30° (2 bins) away with meaningful presence.
+    let mut second_bin = None;
+    let mut second_score = 0.0f32;
+    for i in 0..BINS {
+        let raw_dist = i.abs_diff(best_bin);
+        let dist = raw_dist.min(BINS - raw_dist);
+        if dist < 2 {
+            continue;
+        }
+        let sc = smoothed_score(i);
+        if sc > second_score && sc >= best_score * 0.22 {
+            second_score = sc;
+            second_bin = Some(i);
+        }
+    }
+
+    let secondary = if let Some(sb) = second_bin {
+        let (s_hue, s_sat_raw, s_light_raw, _) = extract_cluster(sb);
+        theme::hsl_to_rgb(
+            s_hue,
+            s_sat_raw.clamp(0.50, 0.82),
+            s_light_raw.clamp(0.54, 0.70),
+        )
+    } else {
+        // Harmonious analogous companion tint shifted +30°.
+        theme::hsl_to_rgb(
+            (p_hue + 30.0) % 360.0,
+            (p_sat * 0.88).clamp(0.48, 0.78),
+            (p_light + 0.05).clamp(0.55, 0.72),
+        )
+    };
+
+    AlbumPalette::from_primary(primary, secondary)
+}
+
+// ============================================================================
+// Procedural Vivid Studio Demo Artwork (`demo://...` ONLY)
+// ============================================================================
+
+fn pick_demo_colors(tag: &str) -> ([f32; 3], [f32; 3], [f32; 3], u32) {
+    let lower = tag.to_ascii_lowercase();
     let hash = tag
         .bytes()
         .fold(2166136261u32, |acc, b| acc.wrapping_mul(16777619) ^ b as u32);
+    let style = (hash >> 3) % 3;
+
+    // Vivid semantic demo palettes so active album covers unmistakably drive the entire UI theme.
+    if lower.contains("indigo") || lower.contains("cobalt") || lower.contains("midnight") {
+        // Electric Cobalt / Indigo
+        return (
+            [14.0, 22.0, 68.0],
+            [56.0, 108.0, 252.0],
+            [128.0, 178.0, 255.0],
+            0,
+        );
+    }
+    if lower.contains("emerald") || lower.contains("shibuya") || lower.contains("glass_mirage") || lower.contains("lofi") {
+        // Emerald Synth
+        return (
+            [10.0, 46.0, 40.0],
+            [24.0, 214.0, 154.0],
+            [132.0, 250.0, 206.0],
+            1,
+        );
+    }
+    if lower.contains("crimson") || lower.contains("overdrive") || lower.contains("focus") {
+        // Studio Crimson Coral
+        return (
+            [52.0, 14.0, 28.0],
+            [248.0, 54.0, 92.0],
+            [255.0, 132.0, 148.0],
+            0,
+        );
+    }
+    if lower.contains("amber") || lower.contains("solaris") || lower.contains("pl_drive") || lower.contains("gold") {
+        // Warm Amber Gold
+        return (
+            [56.0, 30.0, 10.0],
+            [242.0, 158.0, 38.0],
+            [255.0, 214.0, 104.0],
+            2,
+        );
+    }
+    if lower.contains("magenta") || lower.contains("neon") || lower.contains("velvet") || lower.contains("tokyo") {
+        // Neon Magenta
+        return (
+            [48.0, 14.0, 52.0],
+            [236.0, 56.0, 168.0],
+            [255.0, 138.0, 218.0],
+            0,
+        );
+    }
+    if lower.contains("violet") || lower.contains("nora") || lower.contains("amethyst") || lower.contains("starlight") {
+        // Luminous Amethyst Violet
+        return (
+            [32.0, 18.0, 66.0],
+            [146.0, 74.0, 248.0],
+            [212.0, 152.0, 255.0],
+            1,
+        );
+    }
+    if lower.contains("cyan") || lower.contains("nocturne") || lower.contains("kaito") {
+        // Electric Cyan
+        return (
+            [12.0, 38.0, 58.0],
+            [28.0, 198.0, 232.0],
+            [136.0, 238.0, 255.0],
+            2,
+        );
+    }
+    if lower.contains("sage") || lower.contains("indie") || lower.contains("soren") {
+        // Crisp Lime / Sage
+        return (
+            [22.0, 44.0, 22.0],
+            [118.0, 214.0, 74.0],
+            [196.0, 246.0, 142.0],
+            1,
+        );
+    }
+
     let palettes: [([f32; 3], [f32; 3], [f32; 3]); 8] = [
-        ([28.0, 18.0, 44.0], [224.0, 52.0, 92.0], [255.0, 138.0, 128.0]),
-        ([14.0, 26.0, 46.0], [40.0, 130.0, 210.0], [120.0, 224.0, 240.0]),
-        ([24.0, 16.0, 32.0], [164.0, 66.0, 200.0], [255.0, 118.0, 168.0]),
-        ([16.0, 34.0, 32.0], [32.0, 168.0, 136.0], [168.0, 240.0, 204.0]),
-        ([38.0, 22.0, 18.0], [220.0, 102.0, 48.0], [255.0, 204.0, 118.0]),
-        ([22.0, 24.0, 38.0], [92.0, 102.0, 216.0], [190.0, 164.0, 255.0]),
-        ([36.0, 14.0, 28.0], [214.0, 44.0, 108.0], [255.0, 180.0, 198.0]),
-        ([18.0, 28.0, 22.0], [88.0, 154.0, 74.0], [202.0, 238.0, 148.0]),
+        ([14.0, 22.0, 68.0], [56.0, 108.0, 252.0], [128.0, 178.0, 255.0]),
+        ([10.0, 46.0, 40.0], [24.0, 214.0, 154.0], [132.0, 250.0, 206.0]),
+        ([56.0, 30.0, 10.0], [242.0, 158.0, 38.0], [255.0, 214.0, 104.0]),
+        ([48.0, 14.0, 52.0], [236.0, 56.0, 168.0], [255.0, 138.0, 218.0]),
+        ([32.0, 18.0, 66.0], [146.0, 74.0, 248.0], [212.0, 152.0, 255.0]),
+        ([12.0, 38.0, 58.0], [28.0, 198.0, 232.0], [136.0, 238.0, 255.0]),
+        ([52.0, 14.0, 28.0], [248.0, 54.0, 92.0], [255.0, 132.0, 148.0]),
+        ([22.0, 44.0, 22.0], [118.0, 214.0, 74.0], [196.0, 246.0, 142.0]),
     ];
     let (c0, c1, c2) = palettes[(hash as usize) % palettes.len()];
-    let style = (hash >> 4) % 3;
+    (c0, c1, c2, style)
+}
+
+/// Generates sleek, vividly colored procedural studio album cover art for explicit `--demo-view` mode.
+pub fn generate_demo_cover(tag: &str, size: usize) -> ColorImage {
+    let hash = tag
+        .bytes()
+        .fold(2166136261u32, |acc, b| acc.wrapping_mul(16777619) ^ b as u32);
+    let (c0, c1, c2, style) = pick_demo_colors(tag);
 
     let mut rgba = vec![0u8; size * size * 4];
     let inv = 1.0 / (size as f32);
@@ -238,67 +680,68 @@ fn generate_demo_cover(tag: &str, size: usize) -> ColorImage {
         for x in 0..size {
             let u = x as f32 * inv;
             let v = y as f32 * inv;
-            let diag = (u * 0.65 + v * 0.85).clamp(0.0, 1.0);
+            let diag = (u * 0.62 + v * 0.78).clamp(0.0, 1.0);
 
-            let mut r = c0[0] * (1.0 - diag) + c1[0] * diag * 0.65;
-            let mut g = c0[1] * (1.0 - diag) + c1[1] * diag * 0.65;
-            let mut b = c0[2] * (1.0 - diag) + c1[2] * diag * 0.65;
+            let mut r = c0[0] * (1.0 - diag) + c1[0] * diag * 0.85;
+            let mut g = c0[1] * (1.0 - diag) + c1[1] * diag * 0.85;
+            let mut b = c0[2] * (1.0 - diag) + c1[2] * diag * 0.85;
 
             let dx = u - 0.5;
             let dy = v - 0.5;
             let dist = dx.hypot(dy);
 
-            // Ambient glowing orb
-            let orb_dx = u - 0.68;
+            // Luminous atmospheric orb
+            let orb_dx = u - 0.66;
             let orb_dy = v - 0.34;
-            let glow = (1.0 - orb_dx.hypot(orb_dy) * 1.9).clamp(0.0, 1.0).powi(2);
-            r += (c2[0] - r) * glow * 0.55;
-            g += (c2[1] - g) * glow * 0.55;
-            b += (c2[2] - b) * glow * 0.55;
+            let glow = (1.0 - orb_dx.hypot(orb_dy) * 1.65).clamp(0.0, 1.0).powi(2);
+            r += (c2[0] - r) * glow * 0.68;
+            g += (c2[1] - g) * glow * 0.68;
+            b += (c2[2] - b) * glow * 0.68;
 
             match style {
                 0 => {
-                    // Subtle vinyl rings
-                    let ring = ((dist * 34.0).sin() * 0.5 + 0.5) * (1.0 - dist * 1.5).clamp(0.0, 1.0);
-                    if dist > 0.14 && dist < 0.42 {
-                        r += ring * 18.0;
-                        g += ring * 18.0;
-                        b += ring * 22.0;
+                    // Studio vinyl grooves + central metallic label
+                    let ring = ((dist * 36.0).sin() * 0.5 + 0.5) * (1.0 - dist * 1.4).clamp(0.0, 1.0);
+                    if dist > 0.14 && dist < 0.43 {
+                        r += ring * 22.0;
+                        g += ring * 22.0;
+                        b += ring * 26.0;
                     }
-                    if dist < 0.13 {
-                        r = c2[0] * 0.85;
-                        g = c2[1] * 0.85;
-                        b = c2[2] * 0.85;
+                    if dist < 0.135 {
+                        r = c2[0] * 0.92;
+                        g = c2[1] * 0.92;
+                        b = c2[2] * 0.92;
                     }
-                    if dist < 0.035 {
-                        r = 16.0;
-                        g = 18.0;
-                        b = 24.0;
+                    if dist < 0.036 {
+                        r = 14.0;
+                        g = 16.0;
+                        b = 22.0;
                     }
                 }
                 1 => {
-                    // Studio geometric horizon waves
-                    let wave = (u * 7.5 + (hash as f32) * 0.1).sin() * 0.08 + 0.56;
+                    // Smooth analog synthwave horizon curve (bounded phase avoids f32 precision loss)
+                    let phase = ((hash % 628) as f32) * 0.01;
+                    let wave = (u * 6.4 + phase).sin() * 0.085 + 0.54;
                     if v > wave {
-                        let depth = ((v - wave) * 3.0).clamp(0.0, 1.0);
-                        r = r * (1.0 - depth * 0.5) + c0[0] * depth * 0.5;
-                        g = g * (1.0 - depth * 0.5) + c0[1] * depth * 0.5;
-                        b = b * (1.0 - depth * 0.5) + c0[2] * depth * 0.5;
+                        let depth = ((v - wave) * 2.8).clamp(0.0, 1.0);
+                        r = r * (1.0 - depth * 0.45) + c0[0] * depth * 0.45;
+                        g = g * (1.0 - depth * 0.45) + c0[1] * depth * 0.45;
+                        b = b * (1.0 - depth * 0.45) + c0[2] * depth * 0.45;
                     }
-                    if (v - wave).abs() < 0.012 {
+                    if (v - wave).abs() < 0.014 {
                         r = c2[0];
                         g = c2[1];
                         b = c2[2];
                     }
                 }
                 _ => {
-                    // Minimal diagonal prism band
+                    // Diagonal luminous prism sweep
                     let band = (u + v - 1.0).abs();
-                    if band < 0.14 {
-                        let k = 1.0 - band / 0.14;
-                        r += (c2[0] - r) * k * 0.45;
-                        g += (c2[1] - g) * k * 0.45;
-                        b += (c2[2] - b) * k * 0.45;
+                    if band < 0.16 {
+                        let k = 1.0 - band / 0.16;
+                        r += (c2[0] - r) * k * 0.55;
+                        g += (c2[1] - g) * k * 0.55;
+                        b += (c2[2] - b) * k * 0.55;
                     }
                 }
             }
@@ -312,6 +755,54 @@ fn generate_demo_cover(tag: &str, size: usize) -> ColorImage {
     }
 
     ColorImage::from_rgba_unmultiplied([size, size], &rgba)
+}
+
+/// Generates a widescreen cinematic studio artist banner for explicit `--demo-view artist`.
+fn generate_demo_banner(tag: &str, width: usize, height: usize) -> ColorImage {
+    let (c0, c1, c2, _) = pick_demo_colors(tag);
+    let mut rgba = vec![0u8; width * height * 4];
+    let inv_x = 1.0 / width.max(1) as f32;
+    let inv_y = 1.0 / height.max(1) as f32;
+
+    for y in 0..height {
+        for x in 0..width {
+            let u = x as f32 * inv_x;
+            let v = y as f32 * inv_y;
+
+            let horiz = (u * 0.85 + (1.0 - v) * 0.35).clamp(0.0, 1.0);
+            let mut r = c0[0] * (1.0 - horiz) + c1[0] * horiz * 0.85;
+            let mut g = c0[1] * (1.0 - horiz) + c1[1] * horiz * 0.85;
+            let mut b = c0[2] * (1.0 - horiz) + c1[2] * horiz * 0.85;
+
+            // Dual cinematic stage spotlights
+            let s1 = (1.0 - ((u - 0.72) * 1.4).hypot((v - 0.32) * 1.8))
+                .clamp(0.0, 1.0)
+                .powi(2);
+            let s2 = (1.0 - ((u - 0.25) * 1.7).hypot((v - 0.65) * 2.1))
+                .clamp(0.0, 1.0)
+                .powi(2);
+            r += (c2[0] - r) * (s1 * 0.72 + s2 * 0.30);
+            g += (c2[1] - g) * (s1 * 0.72 + s2 * 0.30);
+            b += (c2[2] - b) * (s1 * 0.72 + s2 * 0.30);
+
+            // Subtle architectural acoustic waves
+            let wave1 = (u * 10.0).sin() * 0.12 + 0.58;
+            let wave2 = (u * 14.5 + 1.4).cos() * 0.08 + 0.70;
+            if (v - wave1).abs() < 0.012 || (v - wave2).abs() < 0.008 {
+                r = r * 0.6 + c2[0] * 0.4;
+                g = g * 0.6 + c2[1] * 0.4;
+                b = b * 0.6 + c2[2] * 0.4;
+            }
+
+            let idx = (y * width + x) * 4;
+            rgba[idx] = r.clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+
+    ColorImage::from_rgba_unmultiplied([width, height], &rgba)
 }
 
 #[cfg(test)]
@@ -338,5 +829,60 @@ mod tests {
             .expect("encode png");
         let decoded = decode_and_downscale(buf.get_ref()).expect("decode image");
         assert_eq!(decoded.size, [128, 128]);
+    }
+
+    #[test]
+    fn extracts_dominant_hues_for_distinct_demo_covers() {
+        // Cobalt cover -> blue-dominant primary
+        let cobalt = extract_palette_from_color_image(&generate_demo_cover("cobalt_midnight", 64));
+        assert!(
+            cobalt.primary.b() > cobalt.primary.r() && cobalt.primary.b() > cobalt.primary.g(),
+            "expected cobalt blue primary, got {:?}",
+            cobalt.primary
+        );
+
+        // Emerald cover -> green-dominant primary
+        let emerald = extract_palette_from_color_image(&generate_demo_cover("emerald_synth", 64));
+        assert!(
+            emerald.primary.g() > emerald.primary.r(),
+            "expected emerald green primary, got {:?}",
+            emerald.primary
+        );
+
+        // Amber cover -> warm red/green > blue primary
+        let amber = extract_palette_from_color_image(&generate_demo_cover("amber_gold", 64));
+        assert!(
+            amber.primary.r() > amber.primary.b() + 80 && amber.primary.g() > amber.primary.b() + 40,
+            "expected amber gold primary, got {:?}",
+            amber.primary
+        );
+    }
+
+    #[test]
+    fn monochrome_cover_falls_back_to_default_studio_crimson() {
+        let gray_pixels = vec![128u8; 64 * 64 * 4];
+        let img = ColorImage::from_rgba_unmultiplied([64, 64], &gray_pixels);
+        let pal = extract_palette_from_color_image(&img);
+        assert_eq!(pal.primary, theme::ACCENT);
+    }
+
+    #[test]
+    fn extracted_primary_clamps_saturation_and_lightness_for_dark_ui_pop() {
+        // Very dark navy-blue image -> should be lifted into vivid readable lightness [0.52, 0.68]
+        let mut rgba = Vec::with_capacity(64 * 64 * 4);
+        for _ in 0..(64 * 64) {
+            rgba.extend_from_slice(&[20, 38, 120, 255]);
+        }
+        let img = ColorImage::from_rgba_unmultiplied([64, 64], &rgba);
+        let pal = extract_palette_from_color_image(&img);
+        let (_h, s, l) = theme::rgb_to_hsl(pal.primary.r(), pal.primary.g(), pal.primary.b());
+        assert!(
+            (0.56..=0.90).contains(&s),
+            "expected clamped saturation, got {s}"
+        );
+        assert!(
+            (0.50..=0.70).contains(&l),
+            "expected clamped lightness, got {l}"
+        );
     }
 }

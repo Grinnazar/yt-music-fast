@@ -7,7 +7,7 @@ use ytm_core::{AudioStreamInfo, LikeStatus, NextQueue, Track, YtmError};
 
 use crate::browse::{
     best_thumbnail, extract_like_status, extract_text, parse_duration_str, parse_like_status_str,
-    parse_metadata_runs,
+    parse_metadata_runs_with_refs,
 };
 use crate::client::{CachedStream, InnerClient, PlayerClientProfile, YT_API_BASE};
 
@@ -129,12 +129,12 @@ fn parse_playlist_panel_video(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    let (artists, album, byline_dur) = parse_metadata_runs(byline_runs);
+    let meta = parse_metadata_runs_with_refs(byline_runs);
     let duration_secs = renderer
         .get("lengthText")
         .and_then(extract_text)
         .and_then(|s| parse_duration_str(&s))
-        .or(byline_dur);
+        .or(meta.duration_secs);
 
     let thumbnail_url = renderer.get("thumbnail").and_then(best_thumbnail);
 
@@ -161,8 +161,9 @@ fn parse_playlist_panel_video(
         Track {
             video_id: video_id.to_string(),
             title,
-            artists,
-            album,
+            artists: meta.artists,
+            artist_refs: meta.artist_refs,
+            album: meta.album,
             duration_secs,
             thumbnail_url,
             like_status,

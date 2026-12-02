@@ -5,13 +5,13 @@ use egui::{
 
 use crate::app::{UiAction, YtMusicApp};
 use crate::icons::{self, Icon};
-use crate::theme;
+use crate::theme::{self, AlbumPalette};
 
 /// Clean, trustworthy Google Sign-In modal with 3-step DevTools instructions and local-only privacy notice.
 pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
     let screen = ctx.content_rect();
+    let palette = app.palette();
 
-    // Dimmed backdrop covering the window (instant opaque backdrop without fade-in bleed)
     egui::Area::new(Id::new("auth_modal_backdrop"))
         .fixed_pos(screen.min)
         .order(Order::Middle)
@@ -25,7 +25,6 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
             }
         });
 
-    // Centered dialog card (vertically balanced cleanly above the bottom player bar)
     let modal_w = 512.0_f32.min((screen.width() - 48.0).max(360.0));
     egui::Area::new(Id::new("auth_modal_card"))
         .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, -28.0))
@@ -33,15 +32,14 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
         .fade_in(false)
         .show(ctx, |ui| {
             Frame::new()
-                .fill(theme::BG_SURFACE)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
+                .fill(palette.bg_surface)
+                .stroke(Stroke::new(1.0_f32, palette.border_strong))
                 .corner_radius(CornerRadius::same(14))
                 .inner_margin(Margin::symmetric(20, 16))
                 .show(ui, |ui| {
                     ui.set_min_width(modal_w);
                     ui.set_max_width(modal_w);
 
-                    // Header row (flush to modal_w)
                     ui.allocate_ui_with_layout(
                         vec2(modal_w, 36.0),
                         Layout::left_to_right(Align::Center),
@@ -49,12 +47,12 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                             let (badge_r, _) =
                                 ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
                             ui.painter()
-                                .circle_filled(badge_r.center(), 15.0, theme::ACCENT_SOFT);
+                                .circle_filled(badge_r.center(), 15.0, palette.primary_soft);
                             icons::paint_icon(
                                 ui.painter(),
                                 egui::Rect::from_center_size(badge_r.center(), Vec2::splat(14.0)),
                                 Icon::SignIn,
-                                theme::ACCENT,
+                                palette.primary,
                             );
                             ui.add_space(6.0);
                             ui.vertical(|ui| {
@@ -95,11 +93,10 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
 
                     ui.add_space(10.0);
 
-                    // 3-step instructions card (strictly wrapped inside modal_w)
                     let inner_card_w = (modal_w - 24.0).max(240.0);
                     Frame::new()
-                        .fill(theme::BG_CHROME)
-                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .fill(palette.bg_sidebar)
+                        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::same(11))
                         .show(ui, |ui| {
@@ -107,6 +104,7 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                             ui.set_max_width(inner_card_w);
                             step_row(
                                 ui,
+                                &palette,
                                 "1",
                                 "Open music.youtube.com in your browser while signed in.",
                                 inner_card_w,
@@ -114,6 +112,7 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                             ui.add_space(5.0);
                             step_row(
                                 ui,
+                                &palette,
                                 "2",
                                 "Press F12 → Network tab → filter \"youtubei\" → click any browse or next request.",
                                 inner_card_w,
@@ -121,6 +120,7 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                             ui.add_space(5.0);
                             step_row(
                                 ui,
+                                &palette,
                                 "3",
                                 "Right-click → Copy as cURL (or copy Cookie header) and paste below.",
                                 inner_card_w,
@@ -129,7 +129,6 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
 
                     ui.add_space(8.0);
 
-                    // Local-only privacy notice
                     Frame::new()
                         .fill(Color32::from_rgb(0x14, 0x22, 0x1F))
                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x21, 0x45, 0x3C)))
@@ -152,7 +151,6 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
 
                     ui.add_space(9.0);
 
-                    // Paste box
                     ui.label(
                         RichText::new("Paste Copy as cURL, fetch, or Cookie header")
                             .size(12.2)
@@ -163,8 +161,8 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
 
                     let paste_inner_w = (modal_w - 16.0).max(240.0);
                     Frame::new()
-                        .fill(theme::BG_CANVAS)
-                        .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
+                        .fill(palette.bg_canvas)
+                        .stroke(Stroke::new(1.0_f32, palette.border_strong))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
@@ -190,7 +188,6 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                                 });
                         });
 
-                    // Inline status / error display
                     if let Some(err) = &app.auth_modal.error {
                         ui.add_space(7.0);
                         Frame::new()
@@ -214,7 +211,6 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
 
                     ui.add_space(10.0);
 
-                    // Footer actions (flush to modal_w)
                     ui.allocate_ui_with_layout(
                         vec2(modal_w, 34.0),
                         Layout::left_to_right(Align::Center),
@@ -232,13 +228,15 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let connect_enabled = !app.auth_modal.submitting;
                                 ui.add_enabled_ui(connect_enabled, |ui| {
-                                    if theme::accent_pill_button(ui, "Connect Account").clicked() {
+                                    if theme::accent_pill_button(ui, &palette, "Connect Account")
+                                        .clicked()
+                                    {
                                         actions.push(UiAction::SubmitSignIn(
                                             app.auth_modal.input.clone(),
                                         ));
                                     }
                                 });
-                                if theme::pill_button(ui, "Cancel", false).clicked() {
+                                if theme::pill_button(ui, &palette, "Cancel", false).clicked() {
                                     actions.push(UiAction::CloseAuthModal);
                                 }
                             });
@@ -248,19 +246,19 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
         });
 }
 
-fn step_row(ui: &mut Ui, num: &str, text: &str, max_w: f32) {
+fn step_row(ui: &mut Ui, palette: &AlbumPalette, num: &str, text: &str, max_w: f32) {
     let text_w = (max_w - 30.0).max(160.0);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
         ui.painter()
-            .circle_filled(r.center(), 9.5, theme::ACCENT_SOFT);
+            .circle_filled(r.center(), 9.5, palette.primary_soft);
         ui.painter().text(
             r.center(),
             Align2::CENTER_CENTER,
             num,
             egui::FontId::proportional(11.0),
-            theme::ACCENT_HOVER,
+            palette.primary_hover,
         );
         ui.allocate_ui_with_layout(
             vec2(text_w, 0.0),
