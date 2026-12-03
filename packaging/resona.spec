@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           resona
-Version:        0.2.0
+Version:        0.2.1
 Release:        1%{?dist}
 Summary:        Native YouTube Music Studio
 License:        MIT
@@ -42,5 +42,9 @@ install -Dm0644 %{SOURCE4} %{buildroot}%{_datadir}/icons/hicolor/64x64/apps/reso
 %{_datadir}/icons/hicolor/64x64/apps/resona.png
 
 %changelog
+* Thu Dec 03 2026 Grinnazar <grinnazar@users.noreply.github.com> - 0.2.1-1
+- Fix LOGIN_REQUIRED playback failures by resolving authenticated WEB_REMIX/TVHTML5/WEB_CREATOR streams with pure-Rust base.js cipher execution
+- Wrap long error toasts cleanly and invalidate stream caches on sign-in/sign-out
+
 * Wed Dec 02 2026 Grinnazar <grinnazar@users.noreply.github.com> - 0.2.0-1
 - Rebrand to Resona v0.2.0 with native desktop integration, dynamic album theming, and in-app updater

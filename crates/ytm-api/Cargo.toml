@@ -17,3 +17,4 @@ directories.workspace = true
 tracing.workspace = true
 rand.workspace = true
 rusqlite.workspace = true
+boa_engine.workspace = true

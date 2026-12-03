@@ -37,10 +37,10 @@ What it does:
 
 ### Fedora Native `.rpm` Package
 
-Download `resona-0.2.0-1.x86_64.rpm` from [GitHub Releases](https://github.com/Grinnazar/yt-music-fast/releases/latest) and install with DNF:
+Download `resona-0.2.1-1.x86_64.rpm` from [GitHub Releases](https://github.com/Grinnazar/yt-music-fast/releases/latest) and install with DNF:
 
 ```bash
-sudo dnf install ./resona-0.2.0-1.x86_64.rpm
+sudo dnf install ./resona-0.2.1-1.x86_64.rpm
 ```
 
 Installs `/usr/bin/resona`, `/usr/share/applications/resona.desktop`, and `hicolor` SVG/PNG icons system-wide.

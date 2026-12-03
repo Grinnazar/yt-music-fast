@@ -2,6 +2,7 @@ pub mod actions;
 pub mod auth;
 pub mod browse;
 pub mod browser_auth;
+pub mod cipher;
 pub mod client;
 pub mod lyrics;
 pub mod player;
@@ -49,12 +50,16 @@ impl YtmClient {
                 }
                 let mut guard = self.inner.session.write().await;
                 *guard = Some(session);
+                drop(guard);
+                self.inner.invalidate_session_caches().await;
                 Ok(Some(account))
             }
             Err(YtmError::AuthRequired(reason)) => {
                 warn!(reason = %reason, "saved session expired or invalid; continuing in guest mode");
                 let mut guard = self.inner.session.write().await;
                 *guard = None;
+                drop(guard);
+                self.inner.invalidate_session_caches().await;
                 Ok(None)
             }
             Err(err) => Err(err),
@@ -69,6 +74,8 @@ impl YtmClient {
 
         let mut guard = self.inner.session.write().await;
         *guard = Some(session);
+        drop(guard);
+        self.inner.invalidate_session_caches().await;
         Ok(account)
     }
 
@@ -85,6 +92,7 @@ impl YtmClient {
             let mut guard = self.inner.session.write().await;
             *guard = None;
         }
+        self.inner.invalidate_session_caches().await;
         auth::delete_session_on_disk()
     }
 

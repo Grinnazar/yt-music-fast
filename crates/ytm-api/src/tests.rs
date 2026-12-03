@@ -8,7 +8,7 @@ use ytm_core::{
 use crate::actions::parse_account_menu_response;
 use crate::auth::{
     compute_authorization_header_at, delete_session_at_path, extract_cookie_value,
-    load_session_from_path, parse_auth_input, save_session_to_path, YTM_ORIGIN,
+    load_session_from_path, parse_auth_input, save_session_to_path, YTM_ORIGIN, YT_ORIGIN,
 };
 use crate::browse::{
     best_thumbnail, parse_artist_detail_response, parse_duration_str, parse_home_feed_response,
@@ -176,6 +176,11 @@ fn computes_exact_sapisidhash_variants() {
         fallback_only,
         format!("SAPISIDHASH {ts}_{}", expected_hash("only_sap"))
     );
+
+    // Origin-specific SAPISIDHASH differs between music.youtube.com and www.youtube.com
+    let yt_header = compute_authorization_header_at(cookie, YT_ORIGIN, ts).expect("yt hash");
+    assert_ne!(header, yt_header);
+    assert!(yt_header.starts_with(&format!("SAPISIDHASH {ts}_")));
 }
 
 #[test]
@@ -2007,5 +2012,78 @@ async fn live_smoke_test_artist_lookup_and_page() {
             !all_songs.tracks.is_empty(),
             "top_songs_browse_id playlist should return tracks"
         );
+    }
+}
+
+#[tokio::test]
+#[ignore = "live network smoke test verifying authenticated WEB_REMIX stream deciphering & HTTP 206 playback"]
+async fn live_smoke_test_authenticated_playback() {
+    let client = YtmClient::new().expect("client creation");
+    let account = client
+        .load_saved_session()
+        .await
+        .expect("load_saved_session")
+        .expect("saved session.json required for live authenticated playback test");
+    println!(
+        "[live-auth] signed in as {:?} ({:?})",
+        account.name, account.handle
+    );
+
+    let http = reqwest::Client::new();
+    for (idx, video_id) in ["khnokW3Mw24", "dQw4w9WgXcQ"].into_iter().enumerate() {
+        let force_refresh = idx == 1;
+        let t0 = std::time::Instant::now();
+        let stream = client
+            .resolve_audio_stream(video_id, force_refresh)
+            .await
+            .expect("live authenticated resolve_audio_stream");
+        println!(
+            "[live-auth] {video_id} (force_refresh={force_refresh}) resolved in {:?}: client={} itag={} mime={} len={:?}",
+            t0.elapsed(),
+            stream.client_name,
+            stream.itag,
+            stream.mime_type,
+            stream.content_length
+        );
+        assert!(
+            matches!(stream.itag, 139..=141),
+            "expected AAC MP4 itag 141/140/139, got {}",
+            stream.itag
+        );
+
+        let head_resp = http
+            .get(&stream.url)
+            .header(reqwest::header::USER_AGENT, &stream.user_agent)
+            .header(reqwest::header::RANGE, "bytes=0-65535")
+            .send()
+            .await
+            .expect("head range request");
+        assert_eq!(head_resp.status().as_u16(), 206, "head must return 206");
+        let head_bytes = head_resp.bytes().await.expect("head bytes");
+        assert_eq!(head_bytes.len(), 65_536);
+        assert_eq!(&head_bytes[4..8], b"ftyp", "head chunk should be MP4 ftyp box");
+
+        let total_len = stream
+            .content_length
+            .expect("audio stream should expose content_length");
+        for frac in [0.5_f64, 0.95_f64] {
+            let start = ((total_len as f64) * frac) as u64;
+            let end = (start + 65_535).min(total_len - 1);
+            let resp = http
+                .get(&stream.url)
+                .header(reqwest::header::USER_AGENT, &stream.user_agent)
+                .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                .send()
+                .await
+                .expect("mid/tail range request");
+            assert_eq!(
+                resp.status().as_u16(),
+                206,
+                "{video_id} range {start}-{end} must return 206"
+            );
+            let bytes = resp.bytes().await.expect("range bytes");
+            assert_eq!(bytes.len() as u64, end - start + 1);
+        }
+        println!("[live-auth] {video_id}: verified MP4 ftyp + HTTP 206 at 0%, 50%, 95%");
     }
 }

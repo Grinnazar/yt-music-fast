@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tracing::{debug, warn};
 use ytm_core::{AudioStreamInfo, SessionData, YtmError};
 
 use crate::auth::{self, YTM_ORIGIN};
+use crate::cipher::{self, PlayerCipher, PLAYER_CIPHER_MIN_REFRESH_AGE, PLAYER_CIPHER_TTL};
 
 pub const YTM_API_BASE: &str = "https://music.youtube.com/youtubei/v1";
 pub const YT_API_BASE: &str = "https://www.youtube.com/youtubei/v1";
@@ -34,6 +35,26 @@ impl Default for WebRemixClientConfig {
             client_name: "WEB_REMIX".to_string(),
             client_version: "1.20260707.12.00".to_string(),
             client_id: "67".to_string(),
+            user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36".to_string(),
+        }
+    }
+}
+
+impl WebRemixClientConfig {
+    pub fn tvhtml5() -> Self {
+        Self {
+            client_name: "TVHTML5".to_string(),
+            client_version: "5.20251105".to_string(),
+            client_id: "7".to_string(),
+            user_agent: "Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) 76.0.3809.146/6.0 TV Safari/537.36".to_string(),
+        }
+    }
+
+    pub fn web_creator() -> Self {
+        Self {
+            client_name: "WEB_CREATOR".to_string(),
+            client_version: "1.20260707.00.00".to_string(),
+            client_id: "62".to_string(),
             user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36".to_string(),
         }
     }
@@ -153,6 +174,8 @@ pub struct ClientsConfig {
     pub hl: String,
     pub gl: String,
     pub web_remix: WebRemixClientConfig,
+    pub tvhtml5: WebRemixClientConfig,
+    pub web_creator: WebRemixClientConfig,
     pub visionos: PlayerClientProfile,
     pub ios: PlayerClientProfile,
     pub android_vr: PlayerClientProfile,
@@ -165,6 +188,8 @@ impl Default for ClientsConfig {
             hl: "en".to_string(),
             gl: "US".to_string(),
             web_remix: WebRemixClientConfig::default(),
+            tvhtml5: WebRemixClientConfig::tvhtml5(),
+            web_creator: WebRemixClientConfig::web_creator(),
             visionos: PlayerClientProfile::visionos(),
             ios: PlayerClientProfile::ios(),
             android_vr: PlayerClientProfile::android_vr(),
@@ -219,6 +244,9 @@ pub struct InnerClient {
     pub session: RwLock<Option<SessionData>>,
     pub visitor_data: RwLock<Option<CachedVisitorData>>,
     pub stream_cache: RwLock<HashMap<String, CachedStream>>,
+    pub player_cipher: RwLock<Option<PlayerCipher>>,
+    pub player_cipher_fetch_lock: AsyncMutex<()>,
+    pub verified_web_clients: RwLock<HashSet<String>>,
 }
 
 impl InnerClient {
@@ -239,7 +267,72 @@ impl InnerClient {
             session: RwLock::new(None),
             visitor_data: RwLock::new(None),
             stream_cache: RwLock::new(HashMap::new()),
+            player_cipher: RwLock::new(None),
+            player_cipher_fetch_lock: AsyncMutex::new(()),
+            verified_web_clients: RwLock::new(HashSet::new()),
         }))
+    }
+
+    /// Clears cached stream URLs and web-client verification flags when the active session changes.
+    pub async fn invalidate_session_caches(&self) {
+        self.stream_cache.write().await.clear();
+        self.verified_web_clients.write().await.clear();
+    }
+
+    /// Returns a cached YouTube web player cipher (`base.js` slice + `signatureTimestamp`),
+    /// fetching and preparing a fresh one when missing, expired, or force-refreshed.
+    pub async fn get_player_cipher(&self, force_refresh: bool) -> Result<PlayerCipher, YtmError> {
+        {
+            let guard = self.player_cipher.read().await;
+            if let Some(ref cached) = *guard {
+                let age = cached.fetched_at.elapsed();
+                let fresh_enough = if force_refresh {
+                    age < PLAYER_CIPHER_MIN_REFRESH_AGE
+                } else {
+                    age < PLAYER_CIPHER_TTL
+                };
+                if fresh_enough {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let _fetch_guard = self.player_cipher_fetch_lock.lock().await;
+        // Double-check after acquiring lock so concurrent loads share a single `base.js` download.
+        {
+            let guard = self.player_cipher.read().await;
+            if let Some(ref cached) = *guard {
+                let age = cached.fetched_at.elapsed();
+                let fresh_enough = if force_refresh {
+                    age < PLAYER_CIPHER_MIN_REFRESH_AGE
+                } else {
+                    age < PLAYER_CIPHER_TTL
+                };
+                if fresh_enough {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let fetched = cipher::fetch_player_cipher(&self.http).await?;
+        let mut guard = self.player_cipher.write().await;
+        *guard = Some(fetched.clone());
+        Ok(fetched)
+    }
+
+    pub async fn is_web_client_verified(&self, client_name: &str) -> bool {
+        self.verified_web_clients.read().await.contains(client_name)
+    }
+
+    pub async fn mark_web_client_verified(&self, client_name: &str) {
+        self.verified_web_clients
+            .write()
+            .await
+            .insert(client_name.to_string());
+    }
+
+    pub async fn clear_web_client_verified(&self, client_name: &str) {
+        self.verified_web_clients.write().await.remove(client_name);
     }
 
     /// Returns cached `visitorData` or fetches a fresh one from YouTube `/visitor_id`.
@@ -346,8 +439,16 @@ impl InnerClient {
                 "sign in required for '{endpoint}'"
             )));
         }
-        self.web_remix_post_inner(endpoint, body_fields, session.as_ref(), require_auth)
-            .await
+        self.web_client_post(
+            YTM_API_BASE,
+            YTM_ORIGIN,
+            &self.clients.web_remix,
+            endpoint,
+            body_fields,
+            session.as_ref(),
+            require_auth,
+        )
+        .await
     }
 
     /// Executes an InnerTube `WEB_REMIX` POST using an explicit candidate `SessionData`
@@ -358,28 +459,39 @@ impl InnerClient {
         body_fields: Map<String, Value>,
         session: &SessionData,
     ) -> Result<Value, YtmError> {
-        self.web_remix_post_inner(endpoint, body_fields, Some(session), true)
-            .await
+        self.web_client_post(
+            YTM_API_BASE,
+            YTM_ORIGIN,
+            &self.clients.web_remix,
+            endpoint,
+            body_fields,
+            Some(session),
+            true,
+        )
+        .await
     }
 
-    async fn web_remix_post_inner(
+    /// Executes an InnerTube web-family POST request (`WEB_REMIX`, `TVHTML5`, `WEB_CREATOR`, etc.)
+    /// with origin-matched `SAPISIDHASH` authentication when a `session` is provided.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn web_client_post(
         &self,
+        base_url: &str,
+        origin: &str,
+        cfg: &WebRemixClientConfig,
         endpoint: &str,
         mut body_fields: Map<String, Value>,
         session: Option<&SessionData>,
         require_auth: bool,
     ) -> Result<Value, YtmError> {
-        let cfg = &self.clients.web_remix;
-        let url = format!("{YTM_API_BASE}/{endpoint}?prettyPrint=false");
+        let url = format!("{base_url}/{endpoint}?prettyPrint=false");
+        let referer = format!("{origin}/");
 
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(ORIGIN, HeaderValue::from_static(YTM_ORIGIN));
-        headers.insert(
-            HeaderName::from_static("x-origin"),
-            HeaderValue::from_static(YTM_ORIGIN),
-        );
-        headers.insert(REFERER, HeaderValue::from_static("https://music.youtube.com/"));
+        headers.insert(ORIGIN, header_val(origin)?);
+        headers.insert(HeaderName::from_static("x-origin"), header_val(origin)?);
+        headers.insert(REFERER, header_val(&referer)?);
         headers.insert(USER_AGENT, header_val(&cfg.user_agent)?);
         headers.insert(
             HeaderName::from_static("x-youtube-client-name"),
@@ -397,7 +509,7 @@ impl InnerClient {
         client_ctx.insert("gl".into(), json!(self.clients.gl));
 
         if let Some(sess) = session {
-            let auth_header = auth::compute_authorization_header(&sess.cookie)?;
+            let auth_header = auth::compute_authorization_header_for_origin(&sess.cookie, origin)?;
             headers.insert(COOKIE, header_val(&sess.cookie)?);
             headers.insert(
                 HeaderName::from_static("authorization"),
@@ -425,7 +537,7 @@ impl InnerClient {
                     client_ctx.insert("visitorData".into(), json!(vd));
                 }
                 Err(err) => {
-                    warn!(error = %err, "failed to fetch visitorData for guest WEB_REMIX request");
+                    warn!(error = %err, client = %cfg.client_name, "failed to fetch visitorData for guest web request");
                 }
             }
         }
@@ -444,7 +556,9 @@ impl InnerClient {
             .json(&Value::Object(body_fields))
             .send()
             .await
-            .map_err(|e| YtmError::Network(format!("WEB_REMIX '{endpoint}' failed: {e}")))?;
+            .map_err(|e| {
+                YtmError::Network(format!("{} '{endpoint}' failed: {e}", cfg.client_name))
+            })?;
 
         let status = resp.status();
         let text = resp

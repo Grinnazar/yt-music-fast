@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "MIT"
 
@@ -34,11 +34,12 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# HTTP / crypto / URL (pure Rust + ring via gcc; no openssl-sys, no aws-lc-rs/cmake)
+# HTTP / crypto / URL / pure-Rust JS cipher execution (no openssl-sys, no aws-lc-rs/cmake, no bindgen)
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "gzip", "charset", "http2", "stream"] }
 sha1 = "0.10"
 hex = "0.4"
 url = "2"
+boa_engine = { version = "0.22", default-features = false }
 
 # Audio decoding, buffers, output, OS media controls
 symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mkv", "ogg", "mp3", "pcm", "vorbis", "opt-simd"] }

@@ -332,6 +332,8 @@ pub async fn sign_in_with_browser(
 
     let mut guard = inner.session.write().await;
     *guard = Some(session);
+    drop(guard);
+    inner.invalidate_session_caches().await;
 
     info!(account = %account.name, "browser sign-in completed and persisted");
     Ok(account)

@@ -1067,7 +1067,14 @@ impl YtMusicApp {
 
         while let Ok(evt) = self.event_rx.try_recv() {
             if let AudioEvent::Error(msg) = evt {
-                self.show_toast(format!("Playback error: {msg}"), true, false);
+                let needs_auth = msg.contains("authentication required")
+                    || msg.contains("LOGIN_REQUIRED")
+                    || msg.contains("sign in");
+                let display = msg
+                    .strip_prefix("authentication required: ")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Playback error: {msg}"));
+                self.show_toast(display, true, needs_auth);
             }
         }
 
@@ -2518,6 +2525,8 @@ impl YtMusicApp {
         let enter_t = (toast.created_at.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
         let slide_y = (1.0 - enter_t) * 14.0;
 
+        let max_toast_width = (ctx.content_rect().width() - 48.0).clamp(240.0, 560.0);
+
         egui::Area::new(egui::Id::new("toast_overlay"))
             .anchor(
                 Align2::RIGHT_BOTTOM,
@@ -2532,12 +2541,21 @@ impl YtMusicApp {
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
+                        ui.set_max_width(max_toast_width);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(msg)
-                                    .size(13.0)
-                                    .color(theme::TEXT_PRIMARY),
-                            );
+                            let reserve = if suggest_sign_in { 112.0 } else { 32.0 };
+                            let text_max = (max_toast_width - reserve).max(160.0);
+                            ui.vertical(|ui| {
+                                ui.set_max_width(text_max);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(msg)
+                                            .size(13.0)
+                                            .color(theme::TEXT_PRIMARY),
+                                    )
+                                    .wrap(),
+                                );
+                            });
                             if suggest_sign_in {
                                 ui.add_space(6.0);
                                 if theme::accent_pill_button(ui, &palette, "Sign in").clicked() {

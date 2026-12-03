@@ -5,11 +5,15 @@ use tracing::{debug, warn};
 use url::Url;
 use ytm_core::{AudioStreamInfo, LikeStatus, NextQueue, Track, YtmError};
 
+use crate::auth::{YTM_ORIGIN, YT_ORIGIN};
 use crate::browse::{
     best_thumbnail, extract_like_status, extract_text, parse_duration_str, parse_like_status_str,
     parse_metadata_runs_with_refs,
 };
-use crate::client::{CachedStream, InnerClient, PlayerClientProfile, YT_API_BASE};
+use crate::cipher::{self, CipherInput};
+use crate::client::{
+    CachedStream, InnerClient, PlayerClientProfile, WebRemixClientConfig, YTM_API_BASE, YT_API_BASE,
+};
 
 const DEFAULT_STREAM_TTL: Duration = Duration::from_secs(20 * 60);
 const MIN_STREAM_TTL: Duration = Duration::from_secs(60);
@@ -191,8 +195,14 @@ fn extract_player_overlay_like_status(val: &Value) -> Option<LikeStatus> {
     None
 }
 
-/// Resolves a direct unciphered audio stream URL with in-memory caching and
-/// `VISIONOS` -> refresh `visitorData` + retry `VISIONOS` -> `IOS` -> `ANDROID_VR` fallback.
+/// Resolves a playable audio stream URL with in-memory caching.
+///
+/// - When signed in: uses authenticated web-family clients (`WEB_REMIX` -> `TVHTML5` -> `WEB_CREATOR`)
+///   with `signatureTimestamp` + pure-Rust `base.js` cipher/`n`-parameter resolution (unlocking
+///   256 kbps Premium `itag 141` and satisfying YouTube's `LOGIN_REQUIRED` checks), falling back
+///   to native clients (`VISIONOS` -> `IOS` -> `ANDROID_VR`) if needed.
+/// - When in guest mode: tries native unciphered clients (`VISIONOS` -> `IOS` -> `ANDROID_VR`) first,
+///   then falls back to guest `WEB_REMIX` with mandatory mid-file Range verification.
 pub async fn resolve_audio_stream(
     client: &InnerClient,
     video_id: &str,
@@ -208,15 +218,55 @@ pub async fn resolve_audio_stream(
         }
     }
 
+    let session = client.session.read().await.clone();
     let mut errors = Vec::new();
+    let mut saw_login_required = false;
 
-    // Attempt 1..=3: VISIONOS (101) — primary client.
-    // On the first playback with a newly-minted `visitorData` (or on `force_refresh`),
-    // perform a 1-byte mid-file Range probe so the ~10% of `visitorData` A/B buckets that
-    // enforce mid-stream 403 PO-tokens are discarded immediately before reaching `audio-engine`.
-    // Once a `visitorData` passes the probe, it is marked verified for 6h (0ms overhead thereafter).
+    if let Some(ref sess) = session {
+        let auth_web_clients: [(&str, &str, &WebRemixClientConfig); 3] = [
+            (YTM_API_BASE, YTM_ORIGIN, &client.clients.web_remix),
+            (YT_API_BASE, YT_ORIGIN, &client.clients.tvhtml5),
+            (YT_API_BASE, YT_ORIGIN, &client.clients.web_creator),
+        ];
+
+        for (base_url, origin, cfg) in auth_web_clients {
+            match try_web_player_client(
+                client,
+                video_id,
+                base_url,
+                origin,
+                cfg,
+                Some(sess),
+                force_refresh,
+            )
+            .await
+            {
+                Ok(info) => {
+                    cache_stream(client, video_id, &info).await;
+                    return Ok(info);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if is_login_required_msg(&msg) {
+                        saw_login_required = true;
+                    }
+                    warn!(
+                        video_id,
+                        client = %cfg.client_name,
+                        error = %err,
+                        "authenticated web player attempt failed"
+                    );
+                    errors.push(format!("{}(auth): {err}", cfg.client_name));
+                }
+            }
+        }
+    }
+
+    // Native unauthenticated clients (`VISIONOS` -> `IOS` -> `ANDROID_VR`).
+    // Primary in guest mode; emergency fallback when signed in.
+    let visionos_attempts: u8 = if session.is_some() { 1 } else { 3 };
     let mut vd_current: Option<String> = None;
-    for attempt in 0..3u8 {
+    for attempt in 0..visionos_attempts {
         let must_refresh_vd = attempt > 0 || force_refresh;
         let vd = match client.get_visitor_data(must_refresh_vd).await {
             Ok(v) => {
@@ -269,6 +319,10 @@ pub async fn resolve_audio_stream(
                 }
             }
             Err(err) => {
+                let msg = err.to_string();
+                if is_login_required_msg(&msg) {
+                    saw_login_required = true;
+                }
                 warn!(
                     video_id,
                     attempt,
@@ -277,6 +331,10 @@ pub async fn resolve_audio_stream(
                     "VISIONOS player attempt failed"
                 );
                 errors.push(format!("VISIONOS(attempt {}): {err}", attempt + 1));
+                // If YouTube returned LOGIN_REQUIRED on this IP, retrying visitorData won't help.
+                if is_login_required_msg(&msg) {
+                    break;
+                }
             }
         }
     }
@@ -295,6 +353,10 @@ pub async fn resolve_audio_stream(
             return Ok(info);
         }
         Err(err) => {
+            let msg = err.to_string();
+            if is_login_required_msg(&msg) {
+                saw_login_required = true;
+            }
             warn!(video_id, client = "IOS", error = %err, "IOS fallback failed");
             errors.push(format!("IOS: {err}"));
         }
@@ -314,8 +376,59 @@ pub async fn resolve_audio_stream(
             return Ok(info);
         }
         Err(err) => {
+            let msg = err.to_string();
+            if is_login_required_msg(&msg) {
+                saw_login_required = true;
+            }
             warn!(video_id, client = "ANDROID_VR", error = %err, "ANDROID_VR fallback failed");
             errors.push(format!("ANDROID_VR: {err}"));
+        }
+    }
+
+    // Guest-mode web fallback: try WEB_REMIX with mandatory mid-range probe.
+    if session.is_none() {
+        match try_web_player_client(
+            client,
+            video_id,
+            YTM_API_BASE,
+            YTM_ORIGIN,
+            &client.clients.web_remix,
+            None,
+            force_refresh,
+        )
+        .await
+        {
+            Ok(info) => {
+                cache_stream(client, video_id, &info).await;
+                return Ok(info);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if is_login_required_msg(&msg) {
+                    saw_login_required = true;
+                }
+                warn!(video_id, client = "WEB_REMIX(guest)", error = %err, "guest WEB_REMIX fallback failed");
+                errors.push(format!("WEB_REMIX(guest): {err}"));
+            }
+        }
+    }
+
+    if saw_login_required {
+        if session.is_none() {
+            return Err(YtmError::AuthRequired(
+                "YouTube requires sign-in on this network to play audio. Please sign in with Google."
+                    .into(),
+            ));
+        }
+        let all_auth_web_login_required = errors
+            .iter()
+            .filter(|e| e.contains("(auth):"))
+            .all(|e| is_login_required_msg(e));
+        if all_auth_web_login_required {
+            return Err(YtmError::AuthRequired(
+                "Your YouTube session needs to be refreshed to play audio. Please sign in again."
+                    .into(),
+            ));
         }
     }
 
@@ -323,6 +436,122 @@ pub async fn resolve_audio_stream(
         "all player clients failed for '{video_id}': {}",
         errors.join("; ")
     )))
+}
+
+fn is_login_required_msg(msg: &str) -> bool {
+    msg.contains("LOGIN_REQUIRED")
+        || msg.contains("Sign in to confirm")
+        || msg.contains("HTTP 401")
+        || msg.contains("authentication required")
+}
+
+async fn try_web_player_client(
+    client: &InnerClient,
+    video_id: &str,
+    base_url: &str,
+    origin: &str,
+    cfg: &WebRemixClientConfig,
+    session: Option<&ytm_core::SessionData>,
+    force_refresh: bool,
+) -> Result<AudioStreamInfo, YtmError> {
+    let mut cipher_refreshed = force_refresh;
+    for attempt in 0..2u8 {
+        let player_cipher = client.get_player_cipher(cipher_refreshed).await?;
+
+        let mut body = Map::new();
+        body.insert("videoId".into(), json!(video_id));
+        body.insert("contentCheckOk".into(), json!(true));
+        body.insert("racyCheckOk".into(), json!(true));
+        body.insert(
+            "playbackContext".into(),
+            json!({
+                "contentPlaybackContext": {
+                    "signatureTimestamp": player_cipher.signature_timestamp
+                }
+            }),
+        );
+
+        let val = client
+            .web_client_post(
+                base_url,
+                origin,
+                cfg,
+                "player",
+                body,
+                session,
+                session.is_some(),
+            )
+            .await?;
+
+        let candidate =
+            select_best_audio_candidate(&val, &cfg.client_name, &cfg.user_agent, true)?;
+
+        let final_url = if !candidate.cipher.s.is_empty() || url_has_n_param(&candidate.cipher.url) {
+            cipher::decipher_stream_url(&player_cipher, candidate.cipher).await?
+        } else {
+            candidate.cipher.url
+        };
+
+        let info = AudioStreamInfo {
+            url: final_url,
+            user_agent: cfg.user_agent.clone(),
+            mime_type: candidate.mime_type,
+            itag: candidate.itag,
+            content_length: candidate.content_length,
+            duration_ms: candidate.duration_ms,
+            bitrate: candidate.bitrate,
+            init_range: candidate.init_range,
+            index_range: candidate.index_range,
+            client_name: cfg.client_name.clone(),
+        };
+
+        let needs_probe = session.is_none()
+            || force_refresh
+            || !client.is_web_client_verified(&cfg.client_name).await;
+
+        if !needs_probe {
+            return Ok(info);
+        }
+
+        match probe_mid_range_byte(client, &info).await {
+            Ok(true) => {
+                if session.is_some() {
+                    client.mark_web_client_verified(&cfg.client_name).await;
+                }
+                return Ok(info);
+            }
+            Ok(false) => {
+                client.clear_web_client_verified(&cfg.client_name).await;
+                // If YouTube rotated `base.js` while our cipher was cached, refresh once and retry.
+                if attempt == 0 && !cipher_refreshed {
+                    cipher_refreshed = true;
+                    debug!(
+                        video_id,
+                        client = %cfg.client_name,
+                        "web player mid-range returned 403/410; retrying once with refreshed base.js"
+                    );
+                    continue;
+                }
+                return Err(YtmError::StreamUnavailable(
+                    "mid-range HTTP 403/410 (PO-token or cipher mismatch)".into(),
+                ));
+            }
+            Err(err) => {
+                debug!(video_id, client = %cfg.client_name, error = %err, "mid-range probe skipped due to network error");
+                return Ok(info);
+            }
+        }
+    }
+
+    Err(YtmError::StreamUnavailable(
+        "web player retry exhausted".into(),
+    ))
+}
+
+fn url_has_n_param(url_str: &str) -> bool {
+    Url::parse(url_str)
+        .ok()
+        .is_some_and(|u| u.query_pairs().any(|(k, v)| k == "n" && !v.is_empty()))
 }
 
 /// Probes 1 single byte at the midpoint of the audio stream to confirm mid-file Range requests
@@ -365,12 +594,45 @@ async fn try_player_client(
     select_best_audio_stream(&val, profile)
 }
 
+struct AudioStreamCandidate {
+    cipher: CipherInput,
+    mime_type: String,
+    itag: u32,
+    content_length: Option<u64>,
+    duration_ms: Option<u64>,
+    bitrate: Option<u32>,
+    init_range: Option<(u64, u64)>,
+    index_range: Option<(u64, u64)>,
+}
+
 /// Selects the best direct unciphered AAC MP4 stream (`itag 141 -> 140 -> 139`, then pure-Rust fallback)
 /// from an InnerTube `/player` JSON payload.
 pub fn select_best_audio_stream(
     val: &Value,
     profile: &PlayerClientProfile,
 ) -> Result<AudioStreamInfo, YtmError> {
+    let candidate =
+        select_best_audio_candidate(val, &profile.client_name, &profile.user_agent, false)?;
+    Ok(AudioStreamInfo {
+        url: candidate.cipher.url,
+        user_agent: profile.user_agent.clone(),
+        mime_type: candidate.mime_type,
+        itag: candidate.itag,
+        content_length: candidate.content_length,
+        duration_ms: candidate.duration_ms,
+        bitrate: candidate.bitrate,
+        init_range: candidate.init_range,
+        index_range: candidate.index_range,
+        client_name: profile.client_name.clone(),
+    })
+}
+
+fn select_best_audio_candidate(
+    val: &Value,
+    _client_name: &str,
+    _user_agent: &str,
+    allow_ciphered: bool,
+) -> Result<AudioStreamCandidate, YtmError> {
     let status = val
         .pointer("/playabilityStatus/status")
         .and_then(Value::as_str)
@@ -395,42 +657,56 @@ pub fn select_best_audio_stream(
         .and_then(parse_u64_field)
         .map(|s| s.saturating_mul(1000));
 
-    // Filter to direct unciphered audio formats (must have `url`, no `signatureCipher`/`cipher`).
-    let direct_audio: Vec<&Value> = formats
+    let eligible_audio: Vec<&Value> = formats
         .iter()
         .filter(|fmt| {
-            let has_url = fmt
-                .get("url")
-                .and_then(Value::as_str)
-                .map(|u| !u.trim().is_empty())
-                .unwrap_or(false);
             let is_audio = fmt
                 .get("mimeType")
                 .and_then(Value::as_str)
                 .map(|m| m.starts_with("audio/"))
                 .unwrap_or(false);
-            has_url && is_audio
+            if !is_audio {
+                return false;
+            }
+            let has_url = fmt
+                .get("url")
+                .and_then(Value::as_str)
+                .map(|u| !u.trim().is_empty())
+                .unwrap_or(false);
+            if has_url {
+                return true;
+            }
+            allow_ciphered
+                && fmt
+                    .get("signatureCipher")
+                    .or_else(|| fmt.get("cipher"))
+                    .and_then(Value::as_str)
+                    .map(|c| !c.trim().is_empty())
+                    .unwrap_or(false)
         })
         .collect();
 
-    if direct_audio.is_empty() {
-        return Err(YtmError::StreamUnavailable(
-            "no direct unciphered audio streams in adaptiveFormats".into(),
-        ));
+    if eligible_audio.is_empty() {
+        let msg = if allow_ciphered {
+            "no playable audio streams in adaptiveFormats"
+        } else {
+            "no direct unciphered audio streams in adaptiveFormats"
+        };
+        return Err(YtmError::StreamUnavailable(msg.into()));
     }
 
     // Preferred priority: itag 141 (256k AAC) -> 140 (128k AAC) -> 139 (48k HE-AAC).
     let chosen = [141u32, 140u32, 139u32]
         .into_iter()
         .find_map(|target_itag| {
-            direct_audio
+            eligible_audio
                 .iter()
                 .copied()
                 .find(|f| f.get("itag").and_then(Value::as_u64) == Some(u64::from(target_itag)))
         })
         // Secondary fallback: highest-bitrate audio/mp4 format.
         .or_else(|| {
-            direct_audio
+            eligible_audio
                 .iter()
                 .copied()
                 .filter(|f| {
@@ -443,7 +719,7 @@ pub fn select_best_audio_stream(
         })
         // Tertiary fallback: highest-bitrate non-opus audio format (symphonia has no libopus).
         .or_else(|| {
-            direct_audio
+            eligible_audio
                 .iter()
                 .copied()
                 .filter(|f| {
@@ -458,11 +734,28 @@ pub fn select_best_audio_stream(
             YtmError::StreamUnavailable("no compatible pure-Rust audio format (MP4/AAC) found".into())
         })?;
 
-    let url = chosen
+    let cipher = if let Some(direct_url) = chosen
         .get("url")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        CipherInput {
+            url: direct_url.to_string(),
+            sp: String::new(),
+            s: String::new(),
+        }
+    } else {
+        let raw_cipher = chosen
+            .get("signatureCipher")
+            .or_else(|| chosen.get("cipher"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                YtmError::StreamUnavailable("selected format missing url and signatureCipher".into())
+            })?;
+        cipher::parse_signature_cipher(raw_cipher)?
+    };
+
     let mime_type = chosen
         .get("mimeType")
         .and_then(Value::as_str)
@@ -481,9 +774,8 @@ pub fn select_best_audio_stream(
     let init_range = parse_byte_range(chosen.get("initRange"));
     let index_range = parse_byte_range(chosen.get("indexRange"));
 
-    Ok(AudioStreamInfo {
-        url,
-        user_agent: profile.user_agent.clone(),
+    Ok(AudioStreamCandidate {
+        cipher,
         mime_type,
         itag,
         content_length,
@@ -491,7 +783,6 @@ pub fn select_best_audio_stream(
         bitrate,
         init_range,
         index_range,
-        client_name: profile.client_name.clone(),
     })
 }
 
@@ -551,4 +842,55 @@ fn compute_stream_ttl(url_str: &str) -> Duration {
         }
     }
     DEFAULT_STREAM_TTL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_ciphered_itag_141_when_allowed_and_ignores_when_disallowed() {
+        let payload = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "url": "https://rr1.googlevideo.com/videoplayback?id=direct140",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 130000
+                    },
+                    {
+                        "itag": 141,
+                        "signatureCipher": "s=CIPHER141&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fid%3Dcipher141%26n%3Dtestn123",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 256000,
+                        "contentLength": "9876543"
+                    }
+                ]
+            }
+        });
+
+        let direct_only =
+            select_best_audio_candidate(&payload, "VISIONOS", "ua", false).expect("direct 140");
+        assert_eq!(direct_only.itag, 140);
+        assert!(direct_only.cipher.s.is_empty());
+
+        let with_cipher =
+            select_best_audio_candidate(&payload, "WEB_REMIX", "ua", true).expect("ciphered 141");
+        assert_eq!(with_cipher.itag, 141);
+        assert_eq!(with_cipher.cipher.s, "CIPHER141");
+        assert_eq!(with_cipher.cipher.sp, "sig");
+        assert_eq!(with_cipher.content_length, Some(9_876_543));
+        assert!(url_has_n_param(&with_cipher.cipher.url));
+    }
+
+    #[test]
+    fn recognizes_login_required_error_messages() {
+        assert!(is_login_required_msg(
+            "stream unavailable: LOGIN_REQUIRED: Sign in to confirm you’re not a bot"
+        ));
+        assert!(is_login_required_msg("authentication required: HTTP 401"));
+        assert!(!is_login_required_msg("network error: connection reset"));
+    }
 }

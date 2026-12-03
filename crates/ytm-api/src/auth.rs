@@ -7,6 +7,7 @@ use sha1::{Digest, Sha1};
 use ytm_core::{SessionData, YtmError};
 
 pub const YTM_ORIGIN: &str = "https://music.youtube.com";
+pub const YT_ORIGIN: &str = "https://www.youtube.com";
 
 /// Returns the application configuration directory (`ProjectDirs::from("io", "resona", "resona")`).
 pub fn config_dir() -> Result<PathBuf, YtmError> {
@@ -222,13 +223,21 @@ pub fn compute_authorization_header_at(
     Ok(parts.join(" "))
 }
 
-/// Computes the `Authorization` header value for `https://music.youtube.com` using the current time.
-pub fn compute_authorization_header(cookie_header: &str) -> Result<String, YtmError> {
+/// Computes the `Authorization` header value for a specific origin using the current time.
+pub fn compute_authorization_header_for_origin(
+    cookie_header: &str,
+    origin: &str,
+) -> Result<String, YtmError> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| YtmError::Api(format!("system clock error: {e}")))?
         .as_secs();
-    compute_authorization_header_at(cookie_header, YTM_ORIGIN, ts)
+    compute_authorization_header_at(cookie_header, origin, ts)
+}
+
+/// Computes the `Authorization` header value for `https://music.youtube.com` using the current time.
+pub fn compute_authorization_header(cookie_header: &str) -> Result<String, YtmError> {
+    compute_authorization_header_for_origin(cookie_header, YTM_ORIGIN)
 }
 
 #[derive(Default)]
