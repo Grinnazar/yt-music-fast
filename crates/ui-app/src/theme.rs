@@ -515,11 +515,65 @@ impl ThemeStyle {
     }
 }
 
-/// Persisted user UI preferences saved in `<config_dir>/settings.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+const fn default_true() -> bool {
+    true
+}
+
+fn default_volume() -> f32 {
+    0.85
+}
+
+/// Persisted user UI & playback preferences saved in `<config_dir>/settings.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub theme_style: ThemeStyle,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub animations_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub launch_at_login: bool,
+    #[serde(default = "default_true")]
+    pub autoplay_radio: bool,
+    #[serde(default = "default_true")]
+    pub remember_volume: bool,
+    #[serde(default = "default_volume")]
+    pub saved_volume: f32,
+    #[serde(default)]
+    pub saved_muted: bool,
+    #[serde(default)]
+    pub audio_quality: ytm_core::AudioQuality,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme_style: ThemeStyle::default(),
+            close_to_tray: true,
+            animations_enabled: true,
+            auto_check_updates: true,
+            launch_at_login: false,
+            autoplay_radio: true,
+            remember_volume: true,
+            saved_volume: 0.85,
+            saved_muted: false,
+            audio_quality: ytm_core::AudioQuality::Auto,
+        }
+    }
+}
+
+impl AppSettings {
+    /// Returns a sanitized volume value in `[0.0, 1.0]`, falling back to `0.85` if non-finite.
+    pub fn sanitized_volume(&self) -> f32 {
+        if self.saved_volume.is_finite() {
+            self.saved_volume.clamp(0.0, 1.0)
+        } else {
+            default_volume()
+        }
+    }
 }
 
 /// Returns `<config_dir>/settings.json`.
@@ -1161,7 +1215,7 @@ fn install_system_fonts(ctx: &egui::Context) {
 // Reusable Palette-Aware Styled Components
 // ============================================================================
 
-/// Primary dynamic-accent pill button with WCAG-checked foreground contrast and hover glow.
+/// Primary dynamic-accent pill button with WCAG-checked foreground contrast and smooth hover ring.
 pub fn accent_pill_button(ui: &mut Ui, palette: &AlbumPalette, label: &str) -> Response {
     let btn = egui::Button::new(
         RichText::new(label)
@@ -1174,11 +1228,16 @@ pub fn accent_pill_button(ui: &mut Ui, palette: &AlbumPalette, label: &str) -> R
     .corner_radius(CornerRadius::same(PILL_RADIUS))
     .min_size(Vec2::new(0.0, 34.0));
     let resp = ui.add(btn).on_hover_cursor(CursorIcon::PointingHand);
-    if resp.hovered() && ui.is_enabled() {
+    let hover_t = crate::anim::hover_t(
+        ui.ctx(),
+        resp.id.with("accent_pill_h"),
+        resp.hovered() && ui.is_enabled(),
+    );
+    if hover_t > 0.01 {
         ui.painter().rect_stroke(
             resp.rect.expand(1.5),
             CornerRadius::same(PILL_RADIUS + 1),
-            Stroke::new(1.5_f32, palette.primary_alpha(120)),
+            Stroke::new(1.5_f32, palette.primary_alpha((hover_t * 115.0).round() as u8)),
             StrokeKind::Outside,
         );
     }
@@ -1187,22 +1246,14 @@ pub fn accent_pill_button(ui: &mut Ui, palette: &AlbumPalette, label: &str) -> R
 
 /// Secondary obsidian pill button (optionally highlighted as active with dynamic accent).
 pub fn pill_button(ui: &mut Ui, palette: &AlbumPalette, label: &str, active: bool) -> Response {
-    let (fill, stroke, text_color) = if active {
-        (
-            palette.primary_soft,
-            Stroke::new(1.0_f32, palette.primary),
-            TEXT_PRIMARY,
-        )
-    } else {
-        (
-            palette.bg_surface,
-            Stroke::new(1.0_f32, palette.border_subtle),
-            TEXT_SECONDARY,
-        )
-    };
+    let id = ui.make_persistent_id(("pill_btn", label));
+    let active_t = crate::anim::active_t(ui.ctx(), id.with("act"), active);
+    let fill = blend_rgb(palette.bg_surface, palette.primary_soft, active_t);
+    let border = blend_rgb(palette.border_subtle, palette.primary, active_t);
+    let text_color = blend_rgb(TEXT_SECONDARY, TEXT_PRIMARY, active_t);
     let btn = egui::Button::new(RichText::new(label).color(text_color).size(13.0))
         .fill(fill)
-        .stroke(stroke)
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(PILL_RADIUS))
         .min_size(Vec2::new(0.0, 30.0));
     ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
@@ -1469,10 +1520,57 @@ mod tests {
         let tmp = std::env::temp_dir().join("resona_settings_test.json");
         let saved = AppSettings {
             theme_style: ThemeStyle::PitchBlack,
+            close_to_tray: false,
+            animations_enabled: false,
+            auto_check_updates: false,
+            launch_at_login: true,
+            autoplay_radio: false,
+            remember_volume: false,
+            saved_volume: 0.42,
+            saved_muted: true,
+            audio_quality: ytm_core::AudioQuality::Normal,
         };
         save_settings_to_path(&tmp, &saved).expect("save settings");
         let loaded = load_settings_from_path(&tmp);
         assert_eq!(loaded, saved);
         let _ = std::fs::remove_file(&tmp);
+
+        // Legacy v0.2.1 settings.json without `close_to_tray` or `animations_enabled` defaults both to `true`.
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"theme_style":"ObsidianCrimson"}"#).expect("legacy json");
+        assert_eq!(legacy.theme_style, ThemeStyle::ObsidianCrimson);
+        assert!(legacy.close_to_tray);
+        assert!(legacy.animations_enabled);
+        assert!(AppSettings::default().close_to_tray);
+        assert!(AppSettings::default().animations_enabled);
+    }
+
+    #[test]
+    fn v021_settings_json_deserializes_with_expected_defaults() {
+        let legacy_json = r#"{ "theme_style": "PitchBlack" }"#;
+        let parsed: AppSettings =
+            serde_json::from_str(legacy_json).expect("v0.2.1 settings.json must deserialize");
+        assert_eq!(parsed.theme_style, ThemeStyle::PitchBlack);
+        assert!(parsed.close_to_tray);
+        assert!(parsed.animations_enabled);
+        assert!(parsed.auto_check_updates);
+        assert!(!parsed.launch_at_login);
+        assert!(parsed.autoplay_radio);
+        assert!(parsed.remember_volume);
+        assert!((parsed.saved_volume - 0.85).abs() < 1e-6);
+        assert!(!parsed.saved_muted);
+        assert_eq!(parsed.audio_quality, ytm_core::AudioQuality::Auto);
+
+        let empty_parsed: AppSettings =
+            serde_json::from_str("{}").expect("empty object must deserialize to defaults");
+        assert_eq!(empty_parsed, AppSettings::default());
+
+        let mut bad_vol = AppSettings {
+            saved_volume: f32::NAN,
+            ..Default::default()
+        };
+        assert!((bad_vol.sanitized_volume() - 0.85).abs() < 1e-6);
+        bad_vol.saved_volume = 1.8;
+        assert!((bad_vol.sanitized_volume() - 1.0).abs() < 1e-6);
     }
 }

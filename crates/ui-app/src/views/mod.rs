@@ -7,6 +7,7 @@ pub mod player_bar;
 pub mod playlists;
 pub mod queue;
 pub mod search;
+pub mod settings;
 pub mod sidebar;
 
 use egui::{
@@ -15,6 +16,7 @@ use egui::{
 };
 use ytm_core::{ArtistRef, ArtistSummary, LikeStatus, PlaybackStatus, PlaylistSummary, Track};
 
+use crate::anim;
 use crate::app::{NavTab, UiAction, YtMusicApp};
 use crate::icons::{self, Icon};
 use crate::theme::{self, AlbumPalette};
@@ -157,18 +159,27 @@ pub fn clickable_artists_line(
             let hovered = resp.hovered();
 
             if ui.is_rect_visible(rect) {
-                let color = if hovered {
-                    palette.primary_hover
+                let hover_t = anim::hover_t_with_duration(
+                    ui.ctx(),
+                    resp.id.with("artist_link_h"),
+                    hovered,
+                    0.10,
+                );
+                let color = if hover_t > 0.01 {
+                    theme::lerp_rgba(base_color, palette.primary_hover, hover_t)
                 } else {
                     base_color
                 };
                 ui.painter()
                     .galley_with_override_text_color(rect.min, draw_galley, color);
-                if hovered {
+                if hover_t > 0.02 {
                     let y = rect.max.y - 1.0;
                     ui.painter().line_segment(
                         [pos2(rect.min.x, y), pos2(rect.max.x, y)],
-                        Stroke::new(1.0_f32, palette.primary_hover),
+                        Stroke::new(
+                            1.0_f32,
+                            theme::with_alpha(palette.primary_hover, (hover_t * 255.0).round() as u8),
+                        ),
                     );
                 }
             }
@@ -243,9 +254,8 @@ pub fn render_track_card(
 
     if ui.is_rect_visible(rect) {
         let hovered = ui.rect_contains_pointer(rect);
-        let hover_t = ui
-            .ctx()
-            .animate_bool_with_time(response.id.with("card_hover"), hovered, 0.14);
+        let hover_t =
+            anim::hover_t_with_duration(ui.ctx(), response.id.with("card_hover"), hovered, 0.14);
 
         // Paint artwork first so its per-card palette is cached immediately
         let art_rect = Rect::from_min_size(rect.min + vec2(10.0, 10.0), Vec2::splat(art_size));
@@ -273,9 +283,9 @@ pub fn render_track_card(
             StrokeKind::Inside,
         );
 
-        // Subtle per-card top glow on hover
+        // Subtle per-card top tint on hover
         if hover_t > 0.02 || is_current {
-            let glow_a = ((if is_current { 24.0 } else { 0.0 }) + hover_t * 32.0).round() as u8;
+            let glow_a = ((if is_current { 22.0 } else { 0.0 }) + hover_t * 28.0).round() as u8;
             theme::paint_radial_glow(
                 ui.painter(),
                 rect,
@@ -295,47 +305,64 @@ pub fn render_track_card(
             &track.video_id,
         );
 
-        // Animated circular Play / live equalizer badge in bottom-right of cover art
+        // Smooth Play / focus-gated equalizer badge in bottom-right of cover art
         let badge_t = if is_current { 1.0 } else { hover_t };
         if badge_t > 0.02 {
-            let radius = 16.0 * (0.80 + 0.20 * badge_t);
-            let slide_y = (1.0 - badge_t) * 6.0;
+            let radius = 16.0 * (0.86 + 0.14 * badge_t);
+            let slide_y = (1.0 - badge_t) * 4.0;
             let badge_center = pos2(art_rect.max.x - 22.0, art_rect.max.y - 22.0 + slide_y);
             let alpha = (badge_t * 255.0).round() as u8;
 
-            // Soft drop shadow halo
+            // Soft drop shadow
             ui.painter().circle_filled(
                 badge_center + vec2(0.0, 2.0),
-                radius + 2.5,
-                Color32::from_black_alpha((badge_t * 110.0).round() as u8),
+                radius + 2.0,
+                Color32::from_black_alpha((badge_t * 105.0).round() as u8),
             );
             let badge_fill = theme::with_alpha(
-                if hovered {
-                    card_pal.primary_hover
-                } else {
-                    card_pal.primary
-                },
+                theme::blend_rgb(card_pal.primary, card_pal.primary_hover, hover_t),
                 alpha,
             );
             ui.painter().circle_filled(badge_center, radius, badge_fill);
 
-            let fg = theme::with_alpha(card_pal.on_primary, alpha);
-            if is_current && !hovered {
-                let eq_rect = Rect::from_center_size(badge_center, Vec2::splat(13.0));
-                let time = ui.input(|i| i.time);
-                icons::paint_equalizer_bars(ui.painter(), eq_rect, fg, is_playing, time);
+            if is_current {
+                let eq_alpha = ((1.0 - hover_t) * 255.0).round() as u8;
+                if eq_alpha > 4 {
+                    let eq_rect = Rect::from_center_size(badge_center, Vec2::splat(13.0));
+                    anim::paint_playing_eq(
+                        ui,
+                        eq_rect,
+                        theme::with_alpha(card_pal.on_primary, eq_alpha),
+                        is_playing,
+                        ("card_eq", &track.video_id),
+                    );
+                }
+                let icon_alpha = (hover_t * 255.0).round() as u8;
+                if icon_alpha > 4 {
+                    let icon = if is_playing { Icon::Pause } else { Icon::Play };
+                    let offset = if matches!(icon, Icon::Play) { 1.0 } else { 0.0 };
+                    let icon_rect = Rect::from_center_size(
+                        badge_center + vec2(offset, 0.0),
+                        Vec2::splat(13.0),
+                    );
+                    icons::paint_icon(
+                        ui.painter(),
+                        icon_rect,
+                        icon,
+                        theme::with_alpha(card_pal.on_primary, icon_alpha),
+                    );
+                }
             } else {
-                let icon = if is_playing && hovered {
-                    Icon::Pause
-                } else {
-                    Icon::Play
-                };
-                let offset = if matches!(icon, Icon::Play) { 1.0 } else { 0.0 };
                 let icon_rect = Rect::from_center_size(
-                    badge_center + vec2(offset, 0.0),
-                    Vec2::splat(13.0 * (0.85 + 0.15 * badge_t)),
+                    badge_center + vec2(1.0, 0.0),
+                    Vec2::splat(13.0 * (0.88 + 0.12 * badge_t)),
                 );
-                icons::paint_icon(ui.painter(), icon_rect, icon, fg);
+                icons::paint_icon(
+                    ui.painter(),
+                    icon_rect,
+                    Icon::Play,
+                    theme::with_alpha(card_pal.on_primary, alpha),
+                );
             }
         }
 
@@ -402,9 +429,8 @@ pub fn render_playlist_card(
 
     if ui.is_rect_visible(rect) {
         let hovered = ui.rect_contains_pointer(rect);
-        let hover_t = ui
-            .ctx()
-            .animate_bool_with_time(response.id.with("pl_hover"), hovered, 0.14);
+        let hover_t =
+            anim::hover_t_with_duration(ui.ctx(), response.id.with("pl_hover"), hovered, 0.14);
 
         let card_pal = playlist
             .thumbnail_url
@@ -434,7 +460,7 @@ pub fn render_playlist_card(
                 pos2(rect.center().x, rect.min.y + 42.0),
                 card_w * 0.72,
                 92.0,
-                card_pal.primary_alpha((hover_t * 34.0).round() as u8),
+                card_pal.primary_alpha((hover_t * 30.0).round() as u8),
                 Color32::TRANSPARENT,
             );
         }
@@ -449,14 +475,14 @@ pub fn render_playlist_card(
         );
 
         if hover_t > 0.02 {
-            let radius = 16.0 * (0.80 + 0.20 * hover_t);
-            let slide_y = (1.0 - hover_t) * 6.0;
+            let radius = 16.0 * (0.86 + 0.14 * hover_t);
+            let slide_y = (1.0 - hover_t) * 4.0;
             let badge_center = pos2(art_rect.max.x - 22.0, art_rect.max.y - 22.0 + slide_y);
             let alpha = (hover_t * 255.0).round() as u8;
             ui.painter().circle_filled(
                 badge_center + vec2(0.0, 2.0),
-                radius + 2.5,
-                Color32::from_black_alpha((hover_t * 110.0).round() as u8),
+                radius + 2.0,
+                Color32::from_black_alpha((hover_t * 105.0).round() as u8),
             );
             ui.painter().circle_filled(
                 badge_center,
@@ -465,7 +491,7 @@ pub fn render_playlist_card(
             );
             let icon_rect = Rect::from_center_size(
                 badge_center + vec2(1.0, 0.0),
-                Vec2::splat(13.0 * (0.85 + 0.15 * hover_t)),
+                Vec2::splat(13.0 * (0.88 + 0.12 * hover_t)),
             );
             icons::paint_icon(
                 ui.painter(),
@@ -535,9 +561,8 @@ pub fn render_artist_card(
 
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
-        let hover_t = ui
-            .ctx()
-            .animate_bool_with_time(response.id.with("art_hover"), hovered, 0.14);
+        let hover_t =
+            anim::hover_t_with_duration(ui.ctx(), response.id.with("art_hover"), hovered, 0.14);
 
         let card_pal = artist
             .thumbnail_url
@@ -563,7 +588,7 @@ pub fn render_artist_card(
                 pos2(rect.center().x, rect.min.y + 78.0),
                 avatar_size * 0.78,
                 avatar_size * 0.78,
-                card_pal.primary_alpha((hover_t * 48.0).round() as u8),
+                card_pal.primary_alpha((hover_t * 42.0).round() as u8),
                 Color32::TRANSPARENT,
             );
         }
@@ -578,7 +603,7 @@ pub fn render_artist_card(
         ui.painter().circle_stroke(
             avatar_rect.center(),
             avatar_size * 0.5 + 1.5,
-            Stroke::new(1.5 + hover_t * 1.2, ring_color),
+            Stroke::new(1.5 + hover_t * 1.1, ring_color),
         );
 
         if let Some(url) = artist.thumbnail_url.as_deref() {
@@ -610,11 +635,11 @@ pub fn render_artist_card(
                 RichText::new(&artist.name)
                     .size(13.5)
                     .strong()
-                    .color(if hovered {
-                        card_pal.primary_hover
-                    } else {
-                        theme::TEXT_PRIMARY
-                    }),
+                    .color(theme::lerp_rgba(
+                        theme::TEXT_PRIMARY,
+                        card_pal.primary_hover,
+                        hover_t,
+                    )),
             )
             .truncate(),
         );
@@ -668,57 +693,78 @@ pub fn render_track_row(
     let mut clicked_sub_button = false;
 
     if ui.is_rect_visible(row_rect) {
-        let hover_t = ui
-            .ctx()
-            .animate_bool_with_time(row_resp.id.with("row_hover"), hovered, 0.12);
+        let hover_t = anim::hover_t(ui.ctx(), row_resp.id.with("row_hover"), hovered);
+        let active_t = anim::active_t(ui.ctx(), row_resp.id.with("row_active"), is_current);
 
-        if is_current {
-            let active_bg = palette.primary_alpha((24.0 + hover_t * 14.0).round() as u8);
-            ui.painter()
-                .rect_filled(row_rect, CornerRadius::same(8), active_bg);
-            let bar = Rect::from_min_size(
-                pos2(row_rect.min.x, row_rect.min.y + 10.0),
-                vec2(3.0, row_height - 20.0),
-            );
-            ui.painter()
-                .rect_filled(bar, CornerRadius::same(2), palette.primary);
-        } else if hover_t > 0.01 {
+        if hover_t > 0.01 && active_t < 0.99 {
             ui.painter().rect_filled(
                 row_rect,
                 CornerRadius::same(8),
-                theme::with_alpha(palette.bg_surface, (hover_t * 235.0).round() as u8),
+                theme::with_alpha(
+                    palette.bg_surface,
+                    (hover_t * (1.0 - active_t) * 235.0).round() as u8,
+                ),
+            );
+        }
+        if active_t > 0.01 {
+            let active_bg = palette.primary_alpha(((24.0 + hover_t * 14.0) * active_t).round() as u8);
+            ui.painter()
+                .rect_filled(row_rect, CornerRadius::same(8), active_bg);
+            let bar_h = (row_height - 20.0) * active_t;
+            let bar = Rect::from_center_size(
+                pos2(row_rect.min.x + 1.5, row_rect.center().y),
+                vec2(3.0, bar_h.max(2.0)),
+            );
+            ui.painter().rect_filled(
+                bar,
+                CornerRadius::same(2),
+                theme::with_alpha(palette.primary, (active_t * 255.0).round() as u8),
             );
         }
 
-        // Left column: track index -> hover Play/Pause OR live animated equalizer bars!
+        // Left column: smooth crossfade between index / focus-gated equalizer and hover Play/Pause
         let idx_rect = Rect::from_min_size(
             pos2(row_rect.min.x + 8.0, row_rect.min.y),
             vec2(28.0, row_height),
         );
-        if is_current && !hovered {
-            let eq_rect = Rect::from_center_size(idx_rect.center(), vec2(14.0, 14.0));
-            let time = ui.input(|i| i.time);
-            icons::paint_equalizer_bars(ui.painter(), eq_rect, palette.primary, is_playing, time);
-        } else if hovered {
+        let rest_alpha = ((1.0 - hover_t) * 255.0).round() as u8;
+        if rest_alpha > 4 {
+            if is_current {
+                let eq_rect = Rect::from_center_size(idx_rect.center(), vec2(14.0, 14.0));
+                anim::paint_playing_eq(
+                    ui,
+                    eq_rect,
+                    theme::with_alpha(palette.primary, rest_alpha),
+                    is_playing,
+                    ("row_eq", index, &track.video_id),
+                );
+            } else {
+                ui.painter().text(
+                    idx_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{}", index + 1),
+                    egui::FontId::proportional(12.5),
+                    theme::with_alpha(theme::TEXT_MUTED, rest_alpha),
+                );
+            }
+        }
+        let hover_icon_alpha = (hover_t * 255.0).round() as u8;
+        if hover_icon_alpha > 4 {
             let icon = if is_playing { Icon::Pause } else { Icon::Play };
-            let icon_rect = Rect::from_center_size(idx_rect.center(), Vec2::splat(13.0));
+            let icon_rect = Rect::from_center_size(
+                idx_rect.center(),
+                Vec2::splat(13.0 * (0.90 + 0.10 * hover_t)),
+            );
+            let base_fg = if is_current {
+                palette.primary_hover
+            } else {
+                theme::TEXT_PRIMARY
+            };
             icons::paint_icon(
                 ui.painter(),
                 icon_rect,
                 icon,
-                if is_current {
-                    palette.primary_hover
-                } else {
-                    theme::TEXT_PRIMARY
-                },
-            );
-        } else {
-            ui.painter().text(
-                idx_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                format!("{}", index + 1),
-                egui::FontId::proportional(12.5),
-                theme::TEXT_MUTED,
+                theme::with_alpha(base_fg, hover_icon_alpha),
             );
         }
 
@@ -837,10 +883,8 @@ pub fn render_track_row(
             let disliked = track.like_status == LikeStatus::Disliked;
             let dislike_color = if disliked {
                 palette.primary
-            } else if hovered {
-                theme::TEXT_SECONDARY
             } else {
-                theme::TEXT_MUTED
+                theme::lerp_rgba(theme::TEXT_MUTED, theme::TEXT_SECONDARY, hover_t)
             };
             if icons::icon_button(
                 ui,
@@ -868,12 +912,10 @@ pub fn render_track_row(
             let liked = track.like_status == LikeStatus::Liked;
             let like_color = if liked {
                 palette.primary
-            } else if hovered {
-                theme::TEXT_SECONDARY
             } else {
-                theme::TEXT_MUTED
+                theme::lerp_rgba(theme::TEXT_MUTED, theme::TEXT_SECONDARY, hover_t)
             };
-            if icons::icon_button(
+            if icons::like_icon_button(
                 ui,
                 if liked {
                     Icon::ThumbsUpFilled
@@ -886,6 +928,7 @@ pub fn render_track_row(
                 palette.primary_hover,
                 None,
                 "Like",
+                &track.video_id,
             )
             .clicked()
             {
@@ -896,38 +939,41 @@ pub fn render_track_row(
                 });
             }
 
-            // Inline quick-action buttons on hover
-            if hovered {
-                if icons::icon_button(
-                    ui,
-                    Icon::Plus,
-                    26.0,
-                    13.0,
-                    theme::TEXT_SECONDARY,
-                    theme::TEXT_PRIMARY,
-                    None,
-                    "Add to Up Next",
-                )
-                .clicked()
-                {
-                    clicked_sub_button = true;
-                    actions.push(UiAction::Enqueue(track.clone()));
-                }
-                if icons::icon_button(
-                    ui,
-                    Icon::PlayNext,
-                    26.0,
-                    13.0,
-                    theme::TEXT_SECONDARY,
-                    theme::TEXT_PRIMARY,
-                    None,
-                    "Play next",
-                )
-                .clicked()
-                {
-                    clicked_sub_button = true;
-                    actions.push(UiAction::PlayNext(track.clone()));
-                }
+            // Inline quick-action buttons fading smoothly in on row hover
+            if hover_t > 0.02 {
+                ui.scope(|ui| {
+                    ui.multiply_opacity(hover_t);
+                    if icons::icon_button(
+                        ui,
+                        Icon::Plus,
+                        26.0,
+                        13.0,
+                        theme::TEXT_SECONDARY,
+                        theme::TEXT_PRIMARY,
+                        None,
+                        "Add to Up Next",
+                    )
+                    .clicked()
+                    {
+                        clicked_sub_button = true;
+                        actions.push(UiAction::Enqueue(track.clone()));
+                    }
+                    if icons::icon_button(
+                        ui,
+                        Icon::PlayNext,
+                        26.0,
+                        13.0,
+                        theme::TEXT_SECONDARY,
+                        theme::TEXT_PRIMARY,
+                        None,
+                        "Play next",
+                    )
+                    .clicked()
+                    {
+                        clicked_sub_button = true;
+                        actions.push(UiAction::PlayNext(track.clone()));
+                    }
+                });
             }
         }
     }

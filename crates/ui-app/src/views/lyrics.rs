@@ -4,8 +4,9 @@ use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin, Pos2, Rect, RichText,
     ScrollArea, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
-use ytm_core::{LyricLine, Lyrics, LyricsSource};
+use ytm_core::{LyricLine, Lyrics, LyricsSource, PlaybackStatus};
 
+use crate::anim;
 use crate::app::{UiAction, YtMusicApp};
 use crate::icons::{self, Icon};
 use crate::theme::{self, AlbumPalette};
@@ -211,20 +212,23 @@ fn render_now_playing_focus_card(
             let art_side = (ui.available_width()).min(194.0);
             let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(art_side), Sense::hover());
 
-            // Luminous album-matched ambient aura behind cover art
+            // Subtle album-matched ambient aura (gently breathes while playing & focused)
+            let is_playing = matches!(app.snapshot.status, PlaybackStatus::Playing);
+            let breath =
+                anim::playing_breath(ui.ctx(), ui.id().with("karaoke_art_breath"), is_playing);
             theme::paint_radial_glow(
                 ui.painter(),
                 art_rect.expand(24.0),
                 art_rect.center(),
-                art_side * 0.68,
-                art_side * 0.68,
-                palette.primary_alpha(64),
+                art_side * (0.64 + breath * 0.05),
+                art_side * (0.64 + breath * 0.05),
+                palette.primary_alpha((44.0 + breath * 26.0).round() as u8),
                 Color32::TRANSPARENT,
             );
             ui.painter().rect_filled(
-                art_rect.expand(3.0),
+                art_rect.expand(2.5),
                 CornerRadius::same(13),
-                palette.primary_alpha(42),
+                palette.primary_alpha((28.0 + breath * 26.0).round() as u8),
             );
             app.art_cache.paint_thumbnail(
                 ui,
@@ -232,6 +236,15 @@ fn render_now_playing_focus_card(
                 track.thumbnail_url.as_deref(),
                 CornerRadius::same(10),
                 &track.video_id,
+            );
+            ui.painter().rect_stroke(
+                art_rect,
+                CornerRadius::same(10),
+                Stroke::new(
+                    1.0_f32,
+                    palette.primary_alpha((42.0 + breath * 68.0).round() as u8),
+                ),
+                egui::StrokeKind::Inside,
             );
 
             ui.add_space(12.0);
@@ -516,6 +529,8 @@ fn render_synced_karaoke(
                     render_lyric_line(
                         ui,
                         palette,
+                        idx,
+                        compact,
                         &line.text,
                         is_active,
                         is_past,
@@ -649,6 +664,8 @@ fn render_interlude_dots(
 fn render_lyric_line(
     ui: &mut Ui,
     palette: &AlbumPalette,
+    line_idx: usize,
+    compact: bool,
     text: &str,
     is_active: bool,
     is_past: bool,
@@ -656,46 +673,65 @@ fn render_lyric_line(
     font_id: FontId,
     pad_x: f32,
 ) -> egui::Response {
-    let avail_w = ui.available_width();
-    let wrap_w = (avail_w - pad_x * 2.0).max(120.0);
+    let line_id = ui.make_persistent_id(("karaoke_line", compact, line_idx));
+    let active_t = anim::active_t_with_duration(ui.ctx(), line_id.with("act"), is_active, 0.20);
 
-    let base_color = if is_active {
-        Color32::from_rgb(0x74, 0x7B, 0x8E)
-    } else if is_past {
+    let avail_w = ui.available_width();
+    let indent_x = active_t * 3.5;
+    let wrap_w = (avail_w - pad_x * 2.0 - indent_x).max(120.0);
+
+    let inactive_color = if is_past {
         Color32::from_rgb(0x54, 0x5B, 0x6E)
     } else {
         Color32::from_rgb(0xA2, 0xAA, 0xBD)
     };
+    let active_base = Color32::from_rgb(0x74, 0x7B, 0x8E);
+    let base_color = theme::lerp_rgba(inactive_color, active_base, active_t);
 
     let galley = ui
         .painter()
         .layout(text.to_owned(), font_id, base_color, wrap_w);
-    let pad_y = if is_active { 10.0 } else { 6.0 };
+    let pad_y = 6.0 + 4.0 * active_t;
     let desired = vec2(avail_w, galley.size().y + pad_y * 2.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
 
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
-        if is_active {
-            // Dynamic album-matched highlight backdrop + vertical accent bar
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(10), palette.primary_alpha(24));
-            let accent_bar = Rect::from_min_size(
-                pos2(rect.min.x + 2.0, rect.min.y + 8.0),
-                vec2(3.0, rect.height() - 16.0),
-            );
-            ui.painter()
-                .rect_filled(accent_bar, CornerRadius::same(2), palette.primary);
-        } else if hovered {
+        let hover_t = anim::hover_t(ui.ctx(), line_id.with("hov"), hovered);
+
+        if hover_t > 0.01 && active_t < 0.99 {
             ui.painter().rect_filled(
                 rect,
                 CornerRadius::same(8),
-                Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 12),
+                Color32::from_rgba_unmultiplied(
+                    0xFF,
+                    0xFF,
+                    0xFF,
+                    (hover_t * (1.0 - active_t) * 12.0).round() as u8,
+                ),
+            );
+        }
+        if active_t > 0.01 {
+            // Dynamic album-matched highlight backdrop + smoothly growing vertical accent bar
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(10),
+                palette.primary_alpha((24.0 * active_t).round() as u8),
+            );
+            let bar_h = (rect.height() - 16.0).max(4.0) * active_t;
+            let accent_bar = Rect::from_center_size(
+                pos2(rect.min.x + 3.5, rect.center().y),
+                vec2(3.0, bar_h.max(2.0)),
+            );
+            ui.painter().rect_filled(
+                accent_bar,
+                CornerRadius::same(2),
+                theme::with_alpha(palette.primary, (active_t * 255.0).round() as u8),
             );
         }
 
-        let text_pos = pos2(rect.min.x + pad_x, rect.min.y + pad_y);
+        let text_pos = pos2(rect.min.x + pad_x + indent_x, rect.min.y + pad_y);
 
         if is_active {
             ui.painter().galley(text_pos, galley.clone(), base_color);
@@ -724,18 +760,18 @@ fn render_lyric_line(
                 clipped_painter.galley_with_override_text_color(
                     Pos2::new(text_pos.x, text_pos.y + 1.3),
                     galley.clone(),
-                    palette.primary_alpha(150),
+                    palette.primary_alpha((150.0 * active_t).round() as u8),
                 );
                 // Crisp pure white swept foreground
                 clipped_painter.galley_with_override_text_color(
                     text_pos,
                     galley.clone(),
-                    Color32::WHITE,
+                    theme::lerp_rgba(base_color, Color32::WHITE, active_t.max(0.35)),
                 );
             }
-        } else if hovered {
-            ui.painter()
-                .galley_with_override_text_color(text_pos, galley, theme::TEXT_PRIMARY);
+        } else if hover_t > 0.01 {
+            let fg = theme::lerp_rgba(base_color, theme::TEXT_PRIMARY, hover_t);
+            ui.painter().galley_with_override_text_color(text_pos, galley, fg);
         } else {
             ui.painter().galley(text_pos, galley, base_color);
         }

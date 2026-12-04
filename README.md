@@ -37,10 +37,10 @@ What it does:
 
 ### Fedora Native `.rpm` Package
 
-Download `resona-0.2.1-1.x86_64.rpm` from [GitHub Releases](https://github.com/Grinnazar/yt-music-fast/releases/latest) and install with DNF:
+Download `resona-0.3.0-1.x86_64.rpm` from [GitHub Releases](https://github.com/Grinnazar/yt-music-fast/releases/latest) and install with DNF:
 
 ```bash
-sudo dnf install ./resona-0.2.1-1.x86_64.rpm
+sudo dnf install ./resona-0.3.0-1.x86_64.rpm
 ```
 
 Installs `/usr/bin/resona`, `/usr/share/applications/resona.desktop`, and `hicolor` SVG/PNG icons system-wide.
@@ -60,10 +60,20 @@ Installs `/usr/bin/resona`, `/usr/share/applications/resona.desktop`, and `hicol
   - 36-bin HSL album-art extraction adapts canvas, surfaces, ambient glows, buttons, and scrub/karaoke accents to the playing cover — including true **Pitch Black** monochrome palettes for black/dark covers and **Graphite Platinum** for light/silver covers, all WCAG-contrast checked.
   - Built-in **Style** picker in the sidebar with **10 persisted Theme Styles**: `Auto (Album Art)`, `Pitch Black (AMOLED)`, `Graphite Mono`, `Obsidian Crimson`, `Midnight Blue`, `Emerald Night`, `Warm Amber`, `Violet Synth`, `Rose Quartz`, and `Teal Wave` (saved to `settings.json`).
   - Smooth 400 ms ease-out transitions that halt repaints completely once settled or minimized.
+- **Obsidian Studio Settings Menu (`Ctrl+,`)**:
+  - Dedicated Settings view with 6 organized cards: **Appearance** (10 theme preset swatches + animations toggle), **Window & System** (minimize-to-tray, cross-platform launch at login, startup update checks, OS desktop integration), **Playback & Audio** (`Auto` / `High` / `Normal` stream quality selector, autoplay similar tracks, remembered volume & mute, live audio backend status), **Account & Storage** (Google session status, artwork cache VRAM stats & clear button, config folder shortcut), **Keyboard Shortcuts**, and **About Resona**.
+  - All preferences persist cleanly to `settings.json` with automatic backward compatibility.
+- **Cross-Platform System Tray & Background Playback**:
+  - Pure-Rust D-Bus `StatusNotifierItem` (`ksni`) on Linux and native Win32 notification area (`tray-icon`) on Windows — zero GTK or C system library requirements.
+  - Closing the window optionally minimizes Resona to the system tray / Windows hidden icons while music, radio continuation, and OS media controls continue uninterrupted with **0.00% hidden UI CPU**.
+  - Left-click / activate restores and focuses Resona immediately; right-click provides live track status, Show/Hide, Play/Pause, Next, Previous, and Quit Resona (or press `Ctrl+Q` anytime for a full exit).
+- **Focused Playing & QoL Micro-Animations**:
+  - Live 3-bar organic playing equalizer on active track rows, cards, queue items, and player bar, smooth sub-millisecond scrub-bar interpolation, subtle artwork & karaoke breathing accents, smooth album-art fade-ins, tactile hover/press feedback, like pulse, and crisp view/toast transitions.
+  - **Strictly focus-gated**: continuous playback repaints run only while playing, focused, visible, and enabled — pausing immediately to zero continuous repaints whenever unfocused, minimized/hidden in tray, paused, or disabled in Settings.
 - **Clickable Artist Pages**:
   - Click any artist link (Player Bar, Karaoke stage, Discover, Search, Liked Songs, Playlists/Albums, Queue) to open full YouTube Music Artist pages with hero banners, subscriber counts, expandable bio, **Top Songs** (*See all songs*), **Albums**, **Singles & EPs**, and **Fans Might Also Like**.
 - **Interactive UI Polish**:
-  - Unclipped foreground scrub-bar thumb with floating timestamp preview pill, per-card album-color hover glows, animated 3-bar playing equalizer, right-click track context menus (`Play now`, `Play next`, `Add to queue`, `Go to artist`), and Back/Forward history (`Alt+Left` / `Alt+Right`, mouse side buttons).
+  - Unclipped foreground scrub-bar thumb with floating timestamp preview pill, per-card album-color hover glows, right-click track context menus (`Play now`, `Play next`, `Add to queue`, `Go to artist`), and Back/Forward history (`Alt+Left` / `Alt+Right`, mouse side buttons).
 - **Bounded 8 MiB Sliding-Window Audio Engine**:
   - Direct MP4/AAC stream resolution via YouTube InnerTube (`VISIONOS` primary with mid-file Range verification and `IOS`/`ANDROID_VR` fallback) and pure-Rust `symphonia` decoding.
   - Streams audio in 256 KiB HTTP `Range` chunks inside a strictly bounded **32-slot (8 MiB max) LRU cache** with a pinned 64 KiB header prefix for instant seeking and automatic HTTP 403/410 URL refresh.
@@ -144,11 +154,15 @@ Active whenever no text field is focused:
 | --- | --- |
 | `Space` | Play / Pause |
 | `Left` / `Right` | Seek backward / forward 5 seconds |
+| `Ctrl+Left` / `Ctrl+Right` | Previous / Next track |
 | `Up` / `Down` | Volume up / down 5% |
+| `M` | Mute / Unmute |
 | `L` | Toggle Live Karaoke Lyrics view |
 | `Q` | Toggle Up Next Queue drawer |
 | `Alt+Left` / `Alt+Right` | Navigate Back / Forward through page history |
 | `Ctrl+F` | Focus Search bar (works from anywhere) |
+| `Ctrl+,` | Open Settings (works from anywhere) |
+| `Ctrl+Q` | Quit Resona completely (bypasses close-to-tray) |
 
 ## CLI Options
 
@@ -156,12 +170,12 @@ Active whenever no text field is focused:
 resona [OPTIONS]
 
 OPTIONS:
-    --install                                                              Register Resona as a native desktop app
-    --uninstall                                                            Remove desktop registration, shortcuts, and installed binary
-    --screenshot <path>                                                    Render, save PNG screenshot, and exit
-    --demo-view <home|liked|playlists|karaoke|artist|search|auth|style>    Seed deterministic demo data for UI preview
+    --install                                                                       Register Resona as a native desktop app
+    --uninstall                                                                     Remove desktop registration, shortcuts, and installed binary
+    --screenshot <path>                                                             Render, save PNG screenshot, and exit
+    --demo-view <home|liked|playlists|karaoke|artist|search|auth|style|settings>    Seed deterministic demo data for UI preview
     --demo-cover <indigo|emerald|amber|crimson|magenta|cyan|violet|black|silver|teal>
-                                                                           Select demo cover art palette
-    --demo-scrub-hover                                                     Show hovered scrub knob & timestamp pill in demo mode
-    -h, --help                                                             Print help message
+                                                                                    Select demo cover art palette
+    --demo-scrub-hover                                                              Show hovered scrub knob & timestamp pill in demo mode
+    -h, --help                                                                      Print help message
 ```

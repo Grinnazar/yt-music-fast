@@ -4,6 +4,7 @@ use egui::{
 };
 use ytm_core::{ArtistDetail, PlaylistSummary};
 
+use crate::anim;
 use crate::app::{NavTab, UiAction, YtMusicApp};
 use crate::icons::{self, Icon};
 use crate::theme::{self, AlbumPalette};
@@ -445,11 +446,11 @@ fn render_artist_hero(
                             };
                             let (tr, tresp) = ui.allocate_exact_size(vec2(96.0, 20.0), Sense::click());
                             let tresp = tresp.on_hover_cursor(CursorIcon::PointingHand);
-                            let col = if tresp.hovered() {
-                                theme::TEXT_PRIMARY
-                            } else {
-                                theme::blend_rgb(hero_pal.primary_hover, Color32::WHITE, 0.28)
-                            };
+                            let bio_h =
+                                anim::hover_t(ui.ctx(), tresp.id.with("bio_h"), tresp.hovered());
+                            let base_col =
+                                theme::blend_rgb(hero_pal.primary_hover, Color32::WHITE, 0.28);
+                            let col = theme::lerp_rgba(base_col, theme::TEXT_PRIMARY, bio_h);
                             ui.painter().text(
                                 pos2(tr.min.x, tr.center().y),
                                 egui::Align2::LEFT_CENTER,

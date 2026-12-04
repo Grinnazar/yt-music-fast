@@ -1,15 +1,17 @@
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::load::SizedTexture;
 use egui::{
-    ColorImage, CornerRadius, Image, Rect, TextureHandle, TextureId, TextureOptions, Ui, pos2,
+    Color32, ColorImage, CornerRadius, Image, Rect, TextureHandle, TextureId, TextureOptions, Ui,
+    pos2,
 };
 use image::imageops::FilterType;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
+use crate::anim;
 use crate::icons;
 use crate::theme::{self, AlbumPalette};
 
@@ -23,11 +25,41 @@ pub const MAX_BANNER_H: u32 = 260;
 const MAX_FAILED_CACHE: usize = 256;
 const MAX_PALETTE_CACHE: usize = 256;
 
+/// Summary metrics for the resident GPU artwork & palette cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ArtCacheStats {
+    pub texture_count: usize,
+    pub max_textures: usize,
+    pub palette_count: usize,
+    pub estimated_vram_bytes: usize,
+}
+
+impl ArtCacheStats {
+    /// Human-readable formatted VRAM footprint (e.g. `"0 KB"`, `"512 KB"`, `"2.4 MB"`).
+    pub fn vram_display(&self) -> String {
+        format_bytes(self.estimated_vram_bytes)
+    }
+}
+
+/// Formats a byte count cleanly for UI display.
+pub fn format_bytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", (bytes as f64 / 1024.0).round() as usize)
+    } else if bytes == 0 {
+        "0 KB".to_owned()
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 struct CacheEntry {
     texture: TextureHandle,
     size: [usize; 2],
     palette: AlbumPalette,
     last_used: u64,
+    loaded_at: Instant,
 }
 
 struct DecodedArt {
@@ -93,6 +125,7 @@ impl ArtCache {
                             size,
                             palette,
                             last_used: self.access_tick,
+                            loaded_at: Instant::now(),
                         },
                     );
                     self.evict_if_needed();
@@ -121,6 +154,7 @@ impl ArtCache {
     }
 
     /// Alias matching `art_cache.get(ctx, url)` convenience signature.
+    #[allow(dead_code)]
     pub fn get(&mut self, ctx: &egui::Context, url: &str) -> Option<TextureId> {
         self.get_or_request(url, ctx)
     }
@@ -139,13 +173,22 @@ impl ArtCache {
 
     /// Returns a GPU texture ID for a square thumbnail if cached, otherwise queues an async fetch/decode.
     pub fn get_or_request(&mut self, url: &str, ctx: &egui::Context) -> Option<TextureId> {
+        self.get_or_request_with_timestamp(url, ctx)
+            .map(|(id, _)| id)
+    }
+
+    fn get_or_request_with_timestamp(
+        &mut self,
+        url: &str,
+        ctx: &egui::Context,
+    ) -> Option<(TextureId, Instant)> {
         if url.is_empty() {
             return None;
         }
         if let Some(entry) = self.entries.get_mut(url) {
             self.access_tick = self.access_tick.wrapping_add(1);
             entry.last_used = self.access_tick;
-            return Some(entry.texture.id());
+            return Some((entry.texture.id(), entry.loaded_at));
         }
 
         // Local synthetic album art for explicit `--demo-view` screenshots (zero network).
@@ -156,6 +199,7 @@ impl ArtCache {
             self.access_tick = self.access_tick.wrapping_add(1);
             let handle = ctx.load_texture(format!("art:{url}"), img, TextureOptions::LINEAR);
             let id = handle.id();
+            let loaded_at = Instant::now();
             self.store_palette(url, palette);
             self.entries.insert(
                 url.to_owned(),
@@ -164,10 +208,11 @@ impl ArtCache {
                     size,
                     palette,
                     last_used: self.access_tick,
+                    loaded_at,
                 },
             );
             self.evict_if_needed();
-            return Some(id);
+            return Some((id, loaded_at));
         }
 
         if self.failed.contains(url) || !self.in_flight.insert(url.to_owned()) {
@@ -194,11 +239,21 @@ impl ArtCache {
     }
 
     /// Returns `(TextureId, [w, h])` for a wide banner image (preserving wide aspect ratio).
+    #[allow(dead_code)]
     pub fn get_or_request_banner(
         &mut self,
         url: &str,
         ctx: &egui::Context,
     ) -> Option<(TextureId, [usize; 2])> {
+        self.get_or_request_banner_with_timestamp(url, ctx)
+            .map(|(id, size, _)| (id, size))
+    }
+
+    fn get_or_request_banner_with_timestamp(
+        &mut self,
+        url: &str,
+        ctx: &egui::Context,
+    ) -> Option<(TextureId, [usize; 2], Instant)> {
         if url.is_empty() {
             return None;
         }
@@ -206,7 +261,7 @@ impl ArtCache {
         if let Some(entry) = self.entries.get_mut(&cache_key) {
             self.access_tick = self.access_tick.wrapping_add(1);
             entry.last_used = self.access_tick;
-            return Some((entry.texture.id(), entry.size));
+            return Some((entry.texture.id(), entry.size, entry.loaded_at));
         }
 
         if let Some(tag) = url.strip_prefix("demo://") {
@@ -217,6 +272,7 @@ impl ArtCache {
             let handle =
                 ctx.load_texture(format!("art:{cache_key}"), img, TextureOptions::LINEAR);
             let id = handle.id();
+            let loaded_at = Instant::now();
             self.store_palette(url, palette);
             self.entries.insert(
                 cache_key,
@@ -225,10 +281,11 @@ impl ArtCache {
                     size,
                     palette,
                     last_used: self.access_tick,
+                    loaded_at,
                 },
             );
             self.evict_if_needed();
-            return Some((id, size));
+            return Some((id, size, loaded_at));
         }
 
         if self.failed.contains(&cache_key) || !self.in_flight.insert(cache_key.clone()) {
@@ -253,7 +310,8 @@ impl ArtCache {
         None
     }
 
-    /// Paints rounded cover art if loaded, or a crisp studio placeholder if pending/unavailable.
+    /// Paints rounded cover art with a smooth ~180ms fade-in when newly loaded, or a crisp
+    /// studio placeholder while pending/unavailable.
     pub fn paint_thumbnail(
         &mut self,
         ui: &Ui,
@@ -262,17 +320,26 @@ impl ArtCache {
         corner_radius: CornerRadius,
         fallback_seed: &str,
     ) {
-        if let Some(tex_id) = url.and_then(|u| self.get(ui.ctx(), u)) {
-            Image::from_texture(SizedTexture::new(tex_id, rect.size()))
-                .corner_radius(corner_radius)
-                .paint_at(ui, rect);
+        if let Some((tex_id, loaded_at)) =
+            url.and_then(|u| self.get_or_request_with_timestamp(u, ui.ctx()))
+        {
+            let alpha = anim::art_fade_alpha(ui.ctx(), loaded_at);
+            if alpha < 0.999 {
+                icons::paint_art_placeholder(ui.painter(), rect, corner_radius, fallback_seed);
+            }
+            let mut img = Image::from_texture(SizedTexture::new(tex_id, rect.size()))
+                .corner_radius(corner_radius);
+            if alpha < 0.999 {
+                img = img.tint(Color32::from_white_alpha((alpha * 255.0).round() as u8));
+            }
+            img.paint_at(ui, rect);
         } else {
             icons::paint_art_placeholder(ui.painter(), rect, corner_radius, fallback_seed);
         }
     }
 
-    /// Paints a wide hero banner with aspect-preserving cover-fit cropping (no distortion).
-    /// Returns `true` if a texture was painted.
+    /// Paints a wide hero banner with aspect-preserving cover-fit cropping (no distortion)
+    /// and smooth ~180ms load fade-in. Returns `true` if a texture was painted.
     pub fn paint_banner(
         &mut self,
         ui: &Ui,
@@ -280,7 +347,8 @@ impl ArtCache {
         url: Option<&str>,
         corner_radius: CornerRadius,
     ) -> bool {
-        let Some((tex_id, [tw, th])) = url.and_then(|u| self.get_or_request_banner(u, ui.ctx()))
+        let Some((tex_id, [tw, th], loaded_at)) =
+            url.and_then(|u| self.get_or_request_banner_with_timestamp(u, ui.ctx()))
         else {
             return false;
         };
@@ -301,15 +369,45 @@ impl ArtCache {
             Rect::from_min_max(pos2(0.0, pad_top), pos2(1.0, (pad_top + keep).min(1.0)))
         };
 
-        Image::from_texture(SizedTexture::new(tex_id, rect.size()))
+        let alpha = anim::art_fade_alpha(ui.ctx(), loaded_at);
+        let mut img = Image::from_texture(SizedTexture::new(tex_id, rect.size()))
             .uv(uv)
-            .corner_radius(corner_radius)
-            .paint_at(ui, rect);
+            .corner_radius(corner_radius);
+        if alpha < 0.999 {
+            img = img.tint(Color32::from_white_alpha((alpha * 255.0).round() as u8));
+        }
+        img.paint_at(ui, rect);
         true
     }
 
     pub fn has_in_flight(&self) -> bool {
         !self.in_flight.is_empty()
+    }
+
+    /// Returns current GPU texture count, palette count, and estimated VRAM usage.
+    pub fn stats(&self) -> ArtCacheStats {
+        let estimated_vram_bytes = self
+            .entries
+            .values()
+            .map(|e| e.size[0].saturating_mul(e.size[1]).saturating_mul(4))
+            .sum();
+        ArtCacheStats {
+            texture_count: self.entries.len(),
+            max_textures: MAX_CACHED_TEXTURES,
+            palette_count: self.palettes.len(),
+            estimated_vram_bytes,
+        }
+    }
+
+    /// Releases all cached GPU artwork textures, color palettes, and failed-fetch entries.
+    /// Returns the number of textures and palettes cleared.
+    pub fn clear(&mut self) -> (usize, usize) {
+        let textures = self.entries.len();
+        let palettes = self.palettes.len();
+        self.entries.clear();
+        self.palettes.clear();
+        self.failed.clear();
+        (textures, palettes)
     }
 
     fn store_palette(&mut self, url: &str, palette: AlbumPalette) {
@@ -980,5 +1078,13 @@ mod tests {
             (0.50..=0.70).contains(&l),
             "expected clamped lightness, got {l}"
         );
+    }
+
+    #[test]
+    fn formats_cache_bytes_cleanly() {
+        assert_eq!(format_bytes(0), "0 KB");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(16 * 1024), "16 KB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 + 512 * 1024), "2.5 MB");
     }
 }

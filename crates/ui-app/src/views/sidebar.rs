@@ -4,6 +4,7 @@ use egui::{
     Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
+use crate::anim;
 use crate::app::{NavTab, UiAction, UpdateUiStatus, YtMusicApp};
 use crate::icons::{self, Icon};
 use crate::theme::{self, AlbumPalette, ThemeStyle};
@@ -183,6 +184,20 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                         queue_badge.as_deref(),
                         || actions.push(UiAction::ToggleQueueDrawer),
                     );
+
+                    ui.add_space(6.0);
+                    section_caption(ui, "SYSTEM");
+                    ui.add_space(2.0);
+
+                    nav_item(
+                        ui,
+                        &palette,
+                        Icon::Settings,
+                        "Settings",
+                        app.active_tab == NavTab::Settings,
+                        Some("Ctrl+,"),
+                        || actions.push(UiAction::Navigate(NavTab::Settings)),
+                    );
                 });
 
             ui.add_space(6.0);
@@ -290,30 +305,46 @@ pub fn render_style_picker_popover(
 
                         if ui.is_rect_visible(row_rect) {
                             let hovered = resp.hovered();
-                            if selected {
+                            let hover_t = anim::hover_t(ui.ctx(), resp.id.with("sty_h"), hovered);
+                            let sel_t = anim::active_t(ui.ctx(), resp.id.with("sty_s"), selected);
+
+                            if sel_t > 0.01 {
                                 ui.painter().rect(
                                     row_rect,
                                     CornerRadius::same(8),
-                                    palette.primary_soft,
-                                    Stroke::new(1.0_f32, palette.primary),
+                                    theme::with_alpha(
+                                        palette.primary_soft,
+                                        (sel_t * 255.0).round() as u8,
+                                    ),
+                                    Stroke::new(
+                                        1.0_f32,
+                                        theme::with_alpha(
+                                            palette.primary,
+                                            (sel_t * 255.0).round() as u8,
+                                        ),
+                                    ),
                                     StrokeKind::Inside,
                                 );
-                            } else if hovered {
+                            }
+                            if hover_t > 0.01 && sel_t < 0.99 {
                                 ui.painter().rect_filled(
                                     row_rect,
                                     CornerRadius::same(8),
-                                    palette.bg_hover,
+                                    theme::with_alpha(
+                                        palette.bg_hover,
+                                        (hover_t * (1.0 - sel_t) * 235.0).round() as u8,
+                                    ),
                                 );
                             }
 
                             let swatch_center = pos2(row_rect.min.x + 17.0, row_rect.center().y);
                             paint_theme_swatch(ui.painter(), swatch_center, 7.0, style, &palette);
 
-                            let text_color = if selected || hovered {
-                                theme::TEXT_PRIMARY
-                            } else {
-                                theme::TEXT_SECONDARY
-                            };
+                            let text_color = theme::lerp_rgba(
+                                theme::TEXT_SECONDARY,
+                                theme::TEXT_PRIMARY,
+                                sel_t.max(hover_t),
+                            );
                             ui.painter().text(
                                 pos2(row_rect.min.x + 33.0, row_rect.center().y),
                                 Align2::LEFT_CENTER,
@@ -322,16 +353,19 @@ pub fn render_style_picker_popover(
                                 text_color,
                             );
 
-                            if selected {
+                            if sel_t > 0.02 {
                                 let check_rect = Rect::from_center_size(
                                     pos2(row_rect.max.x - 15.0, row_rect.center().y),
-                                    Vec2::splat(12.0),
+                                    Vec2::splat(12.0 * (0.85 + 0.15 * sel_t)),
                                 );
                                 icons::paint_icon(
                                     ui.painter(),
                                     check_rect,
                                     Icon::Check,
-                                    palette.primary_hover,
+                                    theme::with_alpha(
+                                        palette.primary_hover,
+                                        (sel_t * 255.0).round() as u8,
+                                    ),
                                 );
                             }
                         }
@@ -376,16 +410,9 @@ fn render_install_app_button(
 
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered() && !app.installing_app;
-        let bg = if hovered {
-            palette.primary_soft
-        } else {
-            palette.bg_surface
-        };
-        let border = if hovered {
-            palette.primary
-        } else {
-            palette.border_subtle
-        };
+        let hover_t = anim::hover_t(ui.ctx(), resp.id.with("inst_h"), hovered);
+        let bg = theme::blend_rgb(palette.bg_surface, palette.primary_soft, hover_t);
+        let border = theme::blend_rgb(palette.border_subtle, palette.primary, hover_t);
         ui.painter().rect(
             rect,
             CornerRadius::same(8),
@@ -402,11 +429,7 @@ fn render_install_app_button(
             ui.painter(),
             icon_rect,
             Icon::Download,
-            if hovered {
-                palette.primary_hover
-            } else {
-                theme::TEXT_SECONDARY
-            },
+            theme::lerp_rgba(theme::TEXT_SECONDARY, palette.primary_hover, hover_t),
         );
 
         let label = if app.installing_app {
@@ -445,20 +468,12 @@ fn render_sidebar_footer(
     if ui.is_rect_visible(style_rect) {
         let active = app.show_style_picker;
         let hovered = style_resp.hovered();
-        let bg = if active {
-            palette.primary_soft
-        } else if hovered {
-            palette.bg_hover
-        } else {
-            palette.bg_surface
-        };
-        let border = if active {
-            palette.primary
-        } else if hovered {
-            palette.border_strong
-        } else {
-            palette.border_subtle
-        };
+        let active_t = anim::active_t(ui.ctx(), style_resp.id.with("st_a"), active);
+        let hover_t = anim::hover_t(ui.ctx(), style_resp.id.with("st_h"), hovered);
+        let base_bg = theme::blend_rgb(palette.bg_surface, palette.bg_hover, hover_t);
+        let bg = theme::blend_rgb(base_bg, palette.primary_soft, active_t);
+        let base_border = theme::blend_rgb(palette.border_subtle, palette.border_strong, hover_t);
+        let border = theme::blend_rgb(base_border, palette.primary, active_t);
         ui.painter().rect(
             style_rect,
             CornerRadius::same(8),
@@ -636,7 +651,7 @@ fn render_sidebar_footer(
 }
 
 /// Paints a crisp circular swatch representing `style` (or live adaptive album art for `AutoAlbum`).
-fn paint_theme_swatch(
+pub(crate) fn paint_theme_swatch(
     painter: &egui::Painter,
     center: Pos2,
     radius: f32,
@@ -701,43 +716,51 @@ fn nav_item(
 
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
-        let hover_t = ui
-            .ctx()
-            .animate_bool_with_time(response.id.with("nav_h"), hovered, 0.12);
+        let hover_t = anim::hover_t(ui.ctx(), response.id.with("nav_h"), hovered);
+        let active_t = anim::active_t(ui.ctx(), response.id.with("nav_a"), active);
 
-        if active {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(7), palette.primary_soft);
-            let pill = Rect::from_min_size(
-                pos2(rect.min.x, rect.min.y + 6.0),
-                vec2(3.0, h - 12.0),
-            );
-            ui.painter()
-                .rect_filled(pill, CornerRadius::same(2), palette.primary);
-        } else if hover_t > 0.01 {
+        // Smooth hover fill crossfading seamlessly into active pill fill
+        if hover_t > 0.01 && active_t < 0.99 {
             ui.painter().rect_filled(
                 rect,
                 CornerRadius::same(7),
-                theme::with_alpha(palette.bg_hover, (hover_t * 210.0).round() as u8),
+                theme::with_alpha(
+                    palette.bg_hover,
+                    (hover_t * (1.0 - active_t) * 210.0).round() as u8,
+                ),
+            );
+        }
+        if active_t > 0.01 {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(7),
+                theme::with_alpha(palette.primary_soft, (active_t * 255.0).round() as u8),
+            );
+            let pill_h = (h - 12.0) * active_t;
+            let pill = Rect::from_center_size(
+                pos2(rect.min.x + 1.5, rect.center().y),
+                vec2(3.0, pill_h.max(2.0)),
+            );
+            ui.painter().rect_filled(
+                pill,
+                CornerRadius::same(2),
+                theme::with_alpha(palette.primary, (active_t * 255.0).round() as u8),
             );
         }
 
-        let icon_color = if active {
-            palette.primary_hover
-        } else {
-            theme::lerp_rgba(theme::TEXT_SECONDARY, theme::TEXT_PRIMARY, hover_t)
-        };
+        let base_icon = theme::lerp_rgba(theme::TEXT_SECONDARY, theme::TEXT_PRIMARY, hover_t);
+        let icon_color = theme::lerp_rgba(base_icon, palette.primary_hover, active_t);
         let icon_rect = Rect::from_center_size(
             pos2(rect.min.x + 20.0, rect.center().y),
             Vec2::splat(14.5),
         );
         icons::paint_icon(ui.painter(), icon_rect, icon, icon_color);
 
-        let text_color = if active {
-            theme::TEXT_PRIMARY
-        } else {
-            theme::lerp_rgba(theme::TEXT_SECONDARY, theme::TEXT_PRIMARY, hover_t)
-        };
+        let text_color = theme::lerp_rgba(
+            theme::TEXT_SECONDARY,
+            theme::TEXT_PRIMARY,
+            active_t.max(hover_t),
+        );
 
         let label_clip = Rect::from_min_max(
             pos2(rect.min.x + 36.0, rect.min.y),

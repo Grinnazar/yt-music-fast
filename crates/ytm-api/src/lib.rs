@@ -19,8 +19,9 @@ use std::sync::Arc;
 
 use tracing::warn;
 use ytm_core::{
-    AccountInfo, ArtistDetail, AudioStreamInfo, HomeFeed, LikeStatus, Lyrics, NextQueue,
-    PlaylistDetail, PlaylistSummary, SearchFilter, SearchResults, StreamResolver, Track, YtmError,
+    AccountInfo, ArtistDetail, AudioQuality, AudioStreamInfo, HomeFeed, LikeStatus, Lyrics,
+    NextQueue, PlaylistDetail, PlaylistSummary, SearchFilter, SearchResults, StreamResolver, Track,
+    YtmError,
 };
 
 use crate::client::InnerClient;
@@ -35,6 +36,14 @@ impl YtmClient {
     pub fn new() -> Result<Self, YtmError> {
         let inner = InnerClient::new()?;
         Ok(Self { inner })
+    }
+
+    pub fn set_audio_quality(&self, quality: AudioQuality) {
+        self.inner.set_audio_quality(quality);
+    }
+
+    pub fn audio_quality(&self) -> AudioQuality {
+        self.inner.audio_quality()
     }
 
     pub async fn load_saved_session(&self) -> Result<Option<AccountInfo>, YtmError> {

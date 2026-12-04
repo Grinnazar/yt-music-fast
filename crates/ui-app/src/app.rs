@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,25 +6,30 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use audio_engine::AudioEngineHandle;
 use egui::{Align2, CornerRadius, Frame, Margin, PointerButton, RichText, Stroke, Vec2};
+use raw_window_handle::RawWindowHandle;
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc, watch};
 use ytm_api::YtmClient;
 use ytm_core::{
-    AccountInfo, ArtistDetail, AudioCommand, AudioEvent, HomeFeed, HomeItem, LikeStatus, Lyrics,
-    NextQueue, PlaybackSnapshot, PlaybackStatus, PlaylistDetail, PlaylistSummary, SearchFilter,
-    SearchResults, Track,
+    AccountInfo, ArtistDetail, AudioCommand, AudioEvent, AudioQuality, HomeFeed, HomeItem,
+    LikeStatus, Lyrics, NextQueue, PlaybackSnapshot, PlaybackStatus, PlaylistDetail,
+    PlaylistSummary, RepeatMode, SearchFilter, SearchResults, Track,
 };
 
+use crate::anim::{self, SmoothProgress};
 use crate::art_cache::ArtCache;
 use crate::demo::{DemoCover, DemoView, build_demo_seed};
 use crate::icons::{self, Icon};
-use crate::install;
+use crate::install::{self, DesktopIntegrationStatus};
 use crate::theme::{self, AlbumPalette, AppSettings, DynamicTheme, ThemeStyle};
+use crate::tray::{self, CloseDecision, TrayController, WindowWakeTarget};
 use crate::updater::{self, InstallUpdateOutcome, ReleaseInfo, UpdateCheckResult, UpdateProgress};
 use crate::views;
 
 const MAX_NAV_HISTORY: usize = 50;
 const MAX_ARTIST_CACHE: usize = 16;
+const VOLUME_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+const MAX_AUTOPLAY_RADIO_TRACKS: usize = 20;
 
 /// CLI configuration options parsed in `main.rs`.
 #[derive(Debug, Clone, Default)]
@@ -44,6 +49,7 @@ pub enum NavTab {
     Search,
     Karaoke,
     Artist,
+    Settings,
 }
 
 /// Discover sub-mode switcher (`Home` vs `Explore`).
@@ -69,6 +75,7 @@ pub enum NavDestination {
         name: String,
         browse_id: Option<String>,
     },
+    Settings,
 }
 
 /// All user actions produced by view modules and dispatched centrally by `YtMusicApp`.
@@ -134,10 +141,21 @@ pub enum UiAction {
     SetThemeStyle(ThemeStyle),
     ToggleStylePicker,
     CloseStylePicker,
+    SetCloseToTray(bool),
+    SetAnimationsEnabled(bool),
+    SetAutoCheckUpdates(bool),
+    SetLaunchAtLogin(bool),
+    SetAutoplayRadio(bool),
+    SetRememberVolume(bool),
+    SetAudioQuality(AudioQuality),
+    ClearArtworkCache,
+    OpenConfigFolder,
     CheckForUpdates,
     InstallAvailableUpdate,
     InstallDesktopApp,
+    UninstallDesktopApp,
     DismissToast,
+    QuitApp,
 }
 
 /// Background Tokio task completion messages delivered back to the UI thread.
@@ -172,6 +190,7 @@ enum AsyncResult {
     },
     NextQueueLoaded {
         video_id: String,
+        already_enqueued_radio: bool,
         result: Result<NextQueue, String>,
     },
     LyricsLoaded {
@@ -192,6 +211,7 @@ enum AsyncResult {
         result: Result<InstallUpdateOutcome, String>,
     },
     DesktopAppInstalled(Result<String, String>),
+    DesktopAppUninstalled(Result<String, String>),
 }
 
 /// Interactive state for the Karaoke Lyrics view & side panel.
@@ -320,12 +340,18 @@ pub struct YtMusicApp {
     pub art_cache: ArtCache,
     pub brand_icon_texture: Option<egui::TextureHandle>,
     pub dynamic_theme: DynamicTheme,
+    pub settings: AppSettings,
     pub theme_style: ThemeStyle,
     pub show_style_picker: bool,
     pub style_button_rect: Option<egui::Rect>,
     pub snapshot: PlaybackSnapshot,
-    snapshot_pos_updated_at: Instant,
+    smooth_progress: SmoothProgress,
+    cached_position_ms: f64,
+    view_transition_started: Option<Instant>,
     window_minimized: Arc<AtomicBool>,
+    window_hidden: Arc<AtomicBool>,
+    explicit_quit: Arc<AtomicBool>,
+    tray: TrayController,
     pub demo_mode: bool,
     pub demo_scrub_hover: bool,
 
@@ -333,7 +359,9 @@ pub struct YtMusicApp {
     pub update_status: UpdateUiStatus,
     update_progress_rx: Option<mpsc::UnboundedReceiver<UpdateProgress>>,
     pub installed_as_app: bool,
+    pub desktop_integration: DesktopIntegrationStatus,
     pub installing_app: bool,
+    volume_save_due: Option<Instant>,
 
     // Navigation & browser-style history
     pub active_tab: NavTab,
@@ -388,6 +416,7 @@ pub struct YtMusicApp {
     pub lyrics_state: LyricsUiState,
     last_enriched_track_id: Option<String>,
     pending_radio_for: Option<String>,
+    last_autoplayed_track_id: Option<String>,
 
     // Player bar scrub drag state
     pub scrub_dragging_ms: Option<u64>,
@@ -400,6 +429,7 @@ pub struct YtMusicApp {
 }
 
 impl YtMusicApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         ctx: &egui::Context,
         rt_handle: Handle,
@@ -407,11 +437,27 @@ impl YtMusicApp {
         engine: AudioEngineHandle,
         snapshot_rx: watch::Receiver<PlaybackSnapshot>,
         event_rx: broadcast::Receiver<AudioEvent>,
+        window_handle: Option<RawWindowHandle>,
         cli: CliOptions,
     ) -> Self {
         let (async_tx, async_rx) = mpsc::unbounded_channel();
-        let initial_snapshot = snapshot_rx.borrow().clone();
+        let mut initial_snapshot = snapshot_rx.borrow().clone();
         let window_minimized = Arc::new(AtomicBool::new(false));
+        let window_hidden = Arc::new(AtomicBool::new(false));
+        let explicit_quit = Arc::new(AtomicBool::new(false));
+
+        let tray_enabled = cli.screenshot.is_none();
+        let wake_target = WindowWakeTarget::from_raw_handle(ctx.clone(), window_handle);
+        let tray = TrayController::spawn(
+            &rt_handle,
+            wake_target,
+            engine.clone(),
+            &initial_snapshot,
+            window_hidden.clone(),
+            window_minimized.clone(),
+            explicit_quit.clone(),
+            tray_enabled,
+        );
 
         spawn_audio_wake_bridge(
             &rt_handle,
@@ -419,6 +465,8 @@ impl YtMusicApp {
             event_rx.resubscribe(),
             ctx.clone(),
             window_minimized.clone(),
+            window_hidden.clone(),
+            tray.clone(),
         );
 
         let art_cache = ArtCache::new(rt_handle.clone());
@@ -429,6 +477,21 @@ impl YtMusicApp {
         } else {
             theme::load_settings()
         };
+
+        // Apply saved audio quality preference immediately to the stream resolver client.
+        client.set_audio_quality(saved_settings.audio_quality);
+
+        // Restore saved volume & mute state when enabled (never mutates engine in demo mode).
+        if !demo_mode && saved_settings.remember_volume {
+            let restored_vol = saved_settings.sanitized_volume();
+            engine.send(AudioCommand::SetVolume(restored_vol));
+            if saved_settings.saved_muted {
+                engine.send(AudioCommand::ToggleMute);
+            }
+            initial_snapshot.volume = restored_vol;
+            initial_snapshot.muted = saved_settings.saved_muted;
+        }
+
         let brand_icon_texture = theme::load_brand_icon_color_image().map(|img| {
             ctx.load_texture("resona_brand_icon", img, egui::TextureOptions::LINEAR)
         });
@@ -438,11 +501,25 @@ impl YtMusicApp {
             ctx.memory_mut(|m| m.data.clear());
         }
 
-        let installed_as_app = if demo_mode || cli.screenshot.is_some() {
-            true
+        let desktop_integration = if demo_mode || cli.screenshot.is_some() {
+            DesktopIntegrationStatus::InstalledUser
         } else {
-            install::is_installed_as_app()
+            install::desktop_integration_status()
         };
+        let installed_as_app =
+            !matches!(desktop_integration, DesktopIntegrationStatus::Portable);
+
+        let initial_theme_style = saved_settings.theme_style;
+
+        let initial_pos_ms = initial_snapshot.position_ms;
+        let mut smooth_progress = SmoothProgress::default();
+        smooth_progress.on_snapshot(
+            initial_snapshot.current_track.as_ref().map(|t| t.video_id.as_str()),
+            initial_pos_ms,
+            matches!(initial_snapshot.status, PlaybackStatus::Playing),
+            true,
+            Instant::now(),
+        );
 
         let mut app = Self {
             rt_handle,
@@ -455,18 +532,26 @@ impl YtMusicApp {
             art_cache,
             brand_icon_texture,
             dynamic_theme: DynamicTheme::default(),
-            theme_style: saved_settings.theme_style,
+            settings: saved_settings,
+            theme_style: initial_theme_style,
             show_style_picker: false,
             style_button_rect: None,
             snapshot: initial_snapshot,
-            snapshot_pos_updated_at: Instant::now(),
+            smooth_progress,
+            cached_position_ms: initial_pos_ms as f64,
+            view_transition_started: None,
             window_minimized,
+            window_hidden,
+            explicit_quit,
+            tray,
             demo_mode,
             demo_scrub_hover,
             update_status: UpdateUiStatus::Idle,
             update_progress_rx: None,
             installed_as_app,
+            desktop_integration,
             installing_app: false,
+            volume_save_due: None,
             active_tab: NavTab::Discover,
             discover_mode: DiscoverMode::Home,
             show_karaoke_panel: false,
@@ -504,6 +589,7 @@ impl YtMusicApp {
             lyrics_state: LyricsUiState::default(),
             last_enriched_track_id: None,
             pending_radio_for: None,
+            last_autoplayed_track_id: None,
             scrub_dragging_ms: None,
             toast: None,
             screenshot: ScreenshotState::new(cli.screenshot),
@@ -514,7 +600,7 @@ impl YtMusicApp {
         } else {
             app.spawn_load_session(ctx);
             app.spawn_load_home(ctx, DiscoverMode::Home, false);
-            if !app.screenshot.is_active() {
+            if !app.screenshot.is_active() && app.settings.auto_check_updates {
                 app.spawn_check_updates(ctx, false);
             }
         }
@@ -627,6 +713,28 @@ impl YtMusicApp {
                 self.show_style_picker = true;
                 set_active_demo_track(0, 62_000);
             }
+            DemoView::Settings => {
+                self.active_tab = NavTab::Settings;
+                set_active_demo_track(0, 62_000);
+                // Seed representative artwork entries so cache stats show realistic metrics.
+                let seed_urls: Vec<String> = self
+                    .snapshot
+                    .queue
+                    .iter()
+                    .take(6)
+                    .filter_map(|t| t.thumbnail_url.clone())
+                    .chain(
+                        self.account
+                            .as_ref()
+                            .and_then(|a| a.avatar_url.clone()),
+                    )
+                    .collect();
+                for url in seed_urls {
+                    let _ = self.art_cache.get(ctx, &url);
+                }
+                self.back_stack
+                    .push(NavDestination::Discover(DiscoverMode::Home));
+            }
         }
 
         if let Some(cover) = cover_override {
@@ -690,28 +798,44 @@ impl YtMusicApp {
             .as_ref()
             .map(|t| t.video_id.clone());
 
-        // Snap dynamic palette immediately so frame 1 renders with the exact settled album palette.
+        // Snap dynamic palette & playback progress immediately so frame 1 renders settled.
+        self.smooth_progress.on_snapshot(
+            self.snapshot
+                .current_track
+                .as_ref()
+                .map(|t| t.video_id.as_str()),
+            self.snapshot.position_ms,
+            matches!(self.snapshot.status, PlaybackStatus::Playing),
+            true,
+            Instant::now(),
+        );
+        self.cached_position_ms = self.snapshot.position_ms as f64;
+        self.view_transition_started = None;
         self.sync_dynamic_theme(ctx, false);
     }
 
-    /// Returns interpolated live playback position in milliseconds for smooth 30 FPS karaoke sweeps.
-    pub fn effective_position_ms(&self) -> u64 {
+    /// Returns smooth sub-millisecond playback position for fluid scrub bar rendering.
+    pub fn effective_position_ms_f64(&self) -> f64 {
         if let Some(drag_ms) = self.scrub_dragging_ms {
-            return drag_ms;
+            return drag_ms as f64;
         }
         if self.demo_mode {
-            return self.snapshot.position_ms;
+            return self.snapshot.position_ms as f64;
         }
-        if matches!(self.snapshot.status, PlaybackStatus::Playing) {
-            let elapsed = self.snapshot_pos_updated_at.elapsed().as_millis() as u64;
-            let extrapolated = self.snapshot.position_ms.saturating_add(elapsed.min(400));
-            if self.snapshot.duration_ms > 0 {
-                extrapolated.min(self.snapshot.duration_ms)
-            } else {
-                extrapolated
-            }
+        self.cached_position_ms
+    }
+
+    /// Returns interpolated live playback position in milliseconds for clock & karaoke sweeps.
+    pub fn effective_position_ms(&self) -> u64 {
+        self.effective_position_ms_f64().round().max(0.0) as u64
+    }
+
+    /// Starts the subtle ~130ms view content transition when animations are enabled.
+    fn begin_view_transition(&mut self) {
+        if self.settings.animations_enabled && !self.screenshot.is_active() {
+            self.view_transition_started = Some(Instant::now());
         } else {
-            self.snapshot.position_ms
+            self.view_transition_started = None;
         }
     }
 
@@ -754,10 +878,11 @@ impl YtMusicApp {
 
     /// Determines the active artwork source (or locked user ThemeStyle preset) and updates/ticks `DynamicTheme`.
     fn sync_dynamic_theme(&mut self, ctx: &egui::Context, minimized: bool) {
+        let instant =
+            self.demo_mode || !self.settings.animations_enabled || self.screenshot.is_active();
         if let Some(preset) = self.theme_style.preset_palette() {
             let key = format!("preset:{:?}", self.theme_style);
-            self.dynamic_theme
-                .set_target(Some(&key), preset, self.demo_mode);
+            self.dynamic_theme.set_target(Some(&key), preset, instant);
             self.dynamic_theme.tick(ctx, minimized);
             return;
         }
@@ -794,13 +919,12 @@ impl YtMusicApp {
         match theme_art_url {
             Some(url) => {
                 if let Some(pal) = self.art_cache.ensure_palette(ctx, &url) {
-                    self.dynamic_theme
-                        .set_target(Some(&url), pal, self.demo_mode);
+                    self.dynamic_theme.set_target(Some(&url), pal, instant);
                 }
             }
             None => {
                 self.dynamic_theme
-                    .set_target(None, AlbumPalette::default_studio(), self.demo_mode);
+                    .set_target(None, AlbumPalette::default_studio(), instant);
             }
         }
 
@@ -841,6 +965,7 @@ impl YtMusicApp {
                     .map(|d| d.browse_id.clone())
                     .or_else(|| self.artist_page.browse_id.clone()),
             },
+            NavTab::Settings => NavDestination::Settings,
         }
     }
 
@@ -860,6 +985,7 @@ impl YtMusicApp {
     }
 
     fn apply_destination(&mut self, ctx: &egui::Context, dest: NavDestination) {
+        self.begin_view_transition();
         match dest {
             NavDestination::Discover(mode) => {
                 self.active_tab = NavTab::Discover;
@@ -968,6 +1094,10 @@ impl YtMusicApp {
                 self.playlist_detail.browse_id = None;
                 self.open_artist_impl(ctx, name, browse_id);
             }
+            NavDestination::Settings => {
+                self.active_tab = NavTab::Settings;
+                self.playlist_detail.browse_id = None;
+            }
         }
     }
 
@@ -1058,9 +1188,21 @@ impl YtMusicApp {
     fn sync_audio_state(&mut self, ctx: &egui::Context) {
         if !self.demo_mode && self.snapshot_rx.has_changed().unwrap_or(false) {
             let next = self.snapshot_rx.borrow_and_update().clone();
-            if next.position_ms != self.snapshot.position_ms || next.status != self.snapshot.status
-            {
-                self.snapshot_pos_updated_at = Instant::now();
+            let status_changed = next.status != self.snapshot.status;
+            let track_changed = next.current_track.as_ref().map(|t| t.video_id.as_str())
+                != self
+                    .snapshot
+                    .current_track
+                    .as_ref()
+                    .map(|t| t.video_id.as_str());
+            if next.position_ms != self.snapshot.position_ms || status_changed || track_changed {
+                self.smooth_progress.on_snapshot(
+                    next.current_track.as_ref().map(|t| t.video_id.as_str()),
+                    next.position_ms,
+                    matches!(next.status, PlaybackStatus::Playing),
+                    status_changed || track_changed,
+                    Instant::now(),
+                );
             }
             self.snapshot = next;
         }
@@ -1082,6 +1224,19 @@ impl YtMusicApp {
             let current_track = self.snapshot.current_track.clone();
             if let Some(track) = current_track {
                 if self.last_enriched_track_id.as_deref() != Some(track.video_id.as_str()) {
+                    let enqueue_radio = should_enqueue_radio_tracks(
+                        self.settings.autoplay_radio,
+                        self.pending_radio_for.as_deref(),
+                        self.last_autoplayed_track_id.as_deref(),
+                        &track.video_id,
+                        &self.snapshot,
+                    );
+                    if self.pending_radio_for.as_deref() == Some(track.video_id.as_str()) {
+                        self.pending_radio_for = None;
+                    }
+                    if enqueue_radio {
+                        self.last_autoplayed_track_id = Some(track.video_id.clone());
+                    }
                     self.last_enriched_track_id = Some(track.video_id.clone());
                     self.lyrics_state = LyricsUiState {
                         video_id: Some(track.video_id.clone()),
@@ -1092,9 +1247,12 @@ impl YtMusicApp {
                         manual_scroll_until: None,
                         force_resync: true,
                     };
-                    self.spawn_track_enrichment(ctx, track);
+                    let existing_queue = self.snapshot.queue.clone();
+                    self.spawn_track_enrichment(ctx, track, enqueue_radio, existing_queue);
                 }
             }
+        } else {
+            self.tray.sync_from_snapshot(&self.snapshot);
         }
     }
 
@@ -1338,7 +1496,11 @@ impl YtMusicApp {
                         Err(err) => self.search_error = Some(err),
                     }
                 }
-                AsyncResult::NextQueueLoaded { video_id, result } => {
+                AsyncResult::NextQueueLoaded {
+                    video_id,
+                    already_enqueued_radio,
+                    result,
+                } => {
                     if let Ok(next_q) = result {
                         if let Some(like_status) = next_q.like_status {
                             self.apply_like_status_everywhere(&video_id, like_status);
@@ -1351,8 +1513,22 @@ impl YtMusicApp {
                         }
                         if self.pending_radio_for.as_deref() == Some(video_id.as_str()) {
                             self.pending_radio_for = None;
-                            for radio_track in next_q.tracks {
-                                if radio_track.video_id != video_id {
+                        }
+                        if !already_enqueued_radio {
+                            let should_enqueue = should_enqueue_radio_tracks(
+                                self.settings.autoplay_radio,
+                                self.pending_radio_for.as_deref(),
+                                self.last_autoplayed_track_id.as_deref(),
+                                &video_id,
+                                &self.snapshot,
+                            );
+                            if should_enqueue {
+                                self.last_autoplayed_track_id = Some(video_id.clone());
+                                for radio_track in filter_radio_tracks(
+                                    &self.snapshot.queue,
+                                    &video_id,
+                                    next_q.tracks,
+                                ) {
                                     self.engine.send(AudioCommand::Enqueue(radio_track));
                                 }
                             }
@@ -1424,6 +1600,7 @@ impl YtMusicApp {
                     match result {
                         Ok(InstallUpdateOutcome::Relaunched) => {
                             self.update_status = UpdateUiStatus::Applying;
+                            self.explicit_quit.store(true, Ordering::SeqCst);
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         Ok(InstallUpdateOutcome::ExternalInstallRequired {
@@ -1444,11 +1621,29 @@ impl YtMusicApp {
                     self.installing_app = false;
                     match result {
                         Ok(msg) => {
+                            self.desktop_integration = DesktopIntegrationStatus::InstalledUser;
                             self.installed_as_app = true;
                             self.show_toast(msg, false, false);
                         }
                         Err(err) => {
                             self.show_toast(format!("Install failed: {err}"), true, false);
+                        }
+                    }
+                }
+                AsyncResult::DesktopAppUninstalled(result) => {
+                    self.installing_app = false;
+                    match result {
+                        Ok(msg) => {
+                            self.desktop_integration = DesktopIntegrationStatus::Portable;
+                            self.installed_as_app = false;
+                            if self.settings.launch_at_login {
+                                self.settings.launch_at_login = false;
+                                self.persist_settings();
+                            }
+                            self.show_toast(msg, false, false);
+                        }
+                        Err(err) => {
+                            self.show_toast(format!("Uninstall failed: {err}"), true, false);
                         }
                     }
                 }
@@ -1724,8 +1919,15 @@ impl YtMusicApp {
         });
     }
 
-    fn spawn_track_enrichment(&mut self, ctx: &egui::Context, track: Track) {
+    fn spawn_track_enrichment(
+        &mut self,
+        ctx: &egui::Context,
+        track: Track,
+        enqueue_radio: bool,
+        existing_queue: Vec<Track>,
+    ) {
         let client = self.client.clone();
+        let engine = self.engine.clone();
         let tx = self.async_tx.clone();
         let ctx = ctx.clone();
         let video_id = track.video_id.clone();
@@ -1740,8 +1942,24 @@ impl YtMusicApp {
                 .ok()
                 .and_then(|n| n.lyrics_browse_id.clone());
 
+            // Enqueue radio tracks directly into AudioEngineHandle on the Tokio runtime so
+            // queue continuation never stalls if the user hides Resona to the tray before
+            // the `/next` response returns.
+            let mut enqueued_on_tokio = false;
+            if enqueue_radio {
+                if let Ok(ref next_q) = next_res {
+                    enqueued_on_tokio = true;
+                    for radio_track in
+                        filter_radio_tracks(&existing_queue, &video_id, next_q.tracks.clone())
+                    {
+                        engine.send(AudioCommand::Enqueue(radio_track));
+                    }
+                }
+            }
+
             let _ = tx.send(AsyncResult::NextQueueLoaded {
                 video_id: video_id.clone(),
+                already_enqueued_radio: enqueued_on_tokio,
                 result: next_res.map_err(|e| e.to_string()),
             });
             ctx.request_repaint();
@@ -1852,6 +2070,41 @@ impl YtMusicApp {
         });
     }
 
+    fn spawn_uninstall_desktop_app(&mut self, ctx: &egui::Context) {
+        if self.installing_app {
+            return;
+        }
+        self.installing_app = true;
+        let tx = self.async_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = install::uninstall_app();
+            let _ = tx.send(AsyncResult::DesktopAppUninstalled(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn persist_settings(&mut self) {
+        self.volume_save_due = None;
+        if !self.demo_mode {
+            theme::save_settings(&self.settings);
+        }
+    }
+
+    fn flush_debounced_volume_save(&mut self, force: bool) {
+        if self.demo_mode {
+            self.volume_save_due = None;
+            return;
+        }
+        let should_flush = match self.volume_save_due {
+            Some(due) => force || Instant::now() >= due,
+            None => false,
+        };
+        if should_flush {
+            self.persist_settings();
+        }
+    }
+
     // ========================================================================
     // Action Dispatch
     // ========================================================================
@@ -1870,6 +2123,7 @@ impl YtMusicApp {
                             name: self.artist_page.requested_name.clone(),
                             browse_id: self.artist_page.browse_id.clone(),
                         },
+                        NavTab::Settings => NavDestination::Settings,
                     };
                     self.navigate_to(ctx, dest, true);
                 }
@@ -1938,6 +2192,7 @@ impl YtMusicApp {
                         let dest = self.playlist_detail.return_to.unwrap_or(NavTab::Playlists);
                         self.playlist_detail = PlaylistDetailState::default();
                         self.active_tab = dest;
+                        self.begin_view_transition();
                     }
                 }
                 UiAction::LoadMorePlaylistDetail => {
@@ -1991,6 +2246,7 @@ impl YtMusicApp {
                     index,
                 } => {
                     self.pending_radio_for = None;
+                    self.last_autoplayed_track_id = None;
                     if self.demo_mode {
                         self.snapshot.current_track = Some(track.clone());
                         self.snapshot.queue = queue;
@@ -2007,19 +2263,42 @@ impl YtMusicApp {
                     }
                 }
                 UiAction::PlayTrackWithRadio(track) => {
-                    self.pending_radio_for = Some(track.video_id.clone());
-                    self.last_enriched_track_id = None;
+                    let enqueue_radio = self.settings.autoplay_radio;
+                    // Keep `pending_radio_for = None` because radio enqueueing happens directly
+                    // on Tokio via `spawn_track_enrichment`, preventing any double-enqueue on
+                    // `NextQueueLoaded`.
+                    self.pending_radio_for = None;
+                    self.last_autoplayed_track_id = if enqueue_radio {
+                        Some(track.video_id.clone())
+                    } else {
+                        None
+                    };
                     if self.demo_mode {
+                        self.last_enriched_track_id = None;
                         self.snapshot.current_track = Some(track.clone());
                         self.snapshot.duration_ms = track.duration_secs.unwrap_or(210) * 1000;
                         self.snapshot.position_ms = 0;
                         self.snapshot.status = PlaybackStatus::Playing;
                     } else {
+                        self.last_enriched_track_id = Some(track.video_id.clone());
+                        self.lyrics_state = LyricsUiState {
+                            video_id: Some(track.video_id.clone()),
+                            loading: true,
+                            lyrics: Lyrics::Unavailable,
+                            offset_ms: 0,
+                            last_active_idx: None,
+                            manual_scroll_until: None,
+                            force_resync: true,
+                        };
+                        let seed_queue = vec![track.clone()];
                         self.engine.send(AudioCommand::PlayTrack {
                             track: track.clone(),
-                            queue: vec![track],
+                            queue: seed_queue.clone(),
                             index: 0,
                         });
+                        // Kick off radio queue enrichment immediately on Tokio so hiding to
+                        // tray right after clicking a song still populates Up Next cleanly.
+                        self.spawn_track_enrichment(ctx, track, enqueue_radio, seed_queue);
                         ctx.request_repaint();
                     }
                 }
@@ -2110,7 +2389,17 @@ impl YtMusicApp {
                 }
                 UiAction::SeekMs(ms) => {
                     self.snapshot.position_ms = ms;
-                    self.snapshot_pos_updated_at = Instant::now();
+                    self.smooth_progress.on_snapshot(
+                        self.snapshot
+                            .current_track
+                            .as_ref()
+                            .map(|t| t.video_id.as_str()),
+                        ms,
+                        matches!(self.snapshot.status, PlaybackStatus::Playing),
+                        true,
+                        Instant::now(),
+                    );
+                    self.cached_position_ms = ms as f64;
                     if !self.demo_mode {
                         self.engine.send(AudioCommand::SeekMs(ms));
                     }
@@ -2123,12 +2412,22 @@ impl YtMusicApp {
                     }
                     if !self.demo_mode {
                         self.engine.send(AudioCommand::SetVolume(clamped));
+                        if self.settings.remember_volume {
+                            self.settings.saved_volume = clamped;
+                            self.settings.saved_muted = self.snapshot.muted;
+                            self.volume_save_due = Some(Instant::now() + VOLUME_SAVE_DEBOUNCE);
+                        }
                     }
                 }
                 UiAction::ToggleMute => {
                     self.snapshot.muted = !self.snapshot.muted;
                     if !self.demo_mode {
                         self.engine.send(AudioCommand::ToggleMute);
+                        if self.settings.remember_volume {
+                            self.settings.saved_volume = self.snapshot.volume;
+                            self.settings.saved_muted = self.snapshot.muted;
+                            self.persist_settings();
+                        }
                     }
                 }
                 UiAction::ToggleShuffle => {
@@ -2169,6 +2468,9 @@ impl YtMusicApp {
                         target
                     };
                     self.apply_like_status_everywhere(&video_id, next_status);
+                    if next_status == LikeStatus::Liked {
+                        anim::trigger_like_pulse(ctx, &video_id);
+                    }
                     if let Some(mut cur) = self.snapshot.current_track.clone() {
                         if cur.video_id == video_id {
                             cur.like_status = next_status;
@@ -2259,15 +2561,128 @@ impl YtMusicApp {
                 }
                 UiAction::SetThemeStyle(style) => {
                     self.theme_style = style;
-                    if !self.demo_mode {
-                        theme::save_settings(&AppSettings { theme_style: style });
-                    }
+                    self.settings.theme_style = style;
+                    self.persist_settings();
                 }
                 UiAction::ToggleStylePicker => {
                     self.show_style_picker = !self.show_style_picker;
                 }
                 UiAction::CloseStylePicker => {
                     self.show_style_picker = false;
+                }
+                UiAction::SetCloseToTray(enabled) => {
+                    self.settings.close_to_tray = enabled;
+                    self.persist_settings();
+                }
+                UiAction::SetAnimationsEnabled(enabled) => {
+                    self.settings.animations_enabled = enabled;
+                    if !enabled {
+                        self.view_transition_started = None;
+                    }
+                    self.persist_settings();
+                }
+                UiAction::SetAutoCheckUpdates(enabled) => {
+                    self.settings.auto_check_updates = enabled;
+                    self.persist_settings();
+                }
+                UiAction::SetLaunchAtLogin(enabled) => {
+                    if self.demo_mode {
+                        self.settings.launch_at_login = enabled;
+                        self.show_toast(
+                            if enabled {
+                                "Launch at login enabled"
+                            } else {
+                                "Launch at login disabled"
+                            },
+                            false,
+                            false,
+                        );
+                    } else {
+                        match install::set_launch_at_login(enabled) {
+                            Ok(()) => {
+                                self.settings.launch_at_login = enabled;
+                                self.persist_settings();
+                                self.show_toast(
+                                    if enabled {
+                                        "Resona will launch at login"
+                                    } else {
+                                        "Launch at login disabled"
+                                    },
+                                    false,
+                                    false,
+                                );
+                            }
+                            Err(err) => {
+                                self.show_toast(
+                                    format!("Could not update login autostart: {err}"),
+                                    true,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+                UiAction::SetAutoplayRadio(enabled) => {
+                    self.settings.autoplay_radio = enabled;
+                    if !enabled {
+                        self.pending_radio_for = None;
+                    }
+                    self.persist_settings();
+                }
+                UiAction::SetRememberVolume(enabled) => {
+                    self.settings.remember_volume = enabled;
+                    if enabled {
+                        self.settings.saved_volume = self.snapshot.volume.clamp(0.0, 1.0);
+                        self.settings.saved_muted = self.snapshot.muted;
+                    }
+                    self.persist_settings();
+                }
+                UiAction::SetAudioQuality(quality) => {
+                    self.settings.audio_quality = quality;
+                    self.client.set_audio_quality(quality);
+                    self.persist_settings();
+                    self.show_toast(
+                        format!(
+                            "Audio quality set to {} — applies to next track",
+                            quality.display_name()
+                        ),
+                        false,
+                        false,
+                    );
+                }
+                UiAction::ClearArtworkCache => {
+                    let (textures, palettes) = self.art_cache.clear();
+                    let msg = if textures > 0 || palettes > 0 {
+                        format!(
+                            "Cleared {textures} cached artwork textures and {palettes} palettes"
+                        )
+                    } else {
+                        "Artwork cache is already empty".to_owned()
+                    };
+                    self.show_toast(msg, false, false);
+                    ctx.request_repaint();
+                }
+                UiAction::OpenConfigFolder => {
+                    if self.demo_mode {
+                        self.show_toast("Opened configuration directory", false, false);
+                    } else {
+                        match install::open_config_folder() {
+                            Ok(dir) => {
+                                self.show_toast(
+                                    format!("Opened {}", dir.display()),
+                                    false,
+                                    false,
+                                );
+                            }
+                            Err(err) => {
+                                self.show_toast(
+                                    format!("Could not open config folder: {err}"),
+                                    true,
+                                    false,
+                                );
+                            }
+                        }
+                    }
                 }
                 UiAction::CheckForUpdates => {
                     if !self.demo_mode {
@@ -2290,8 +2705,22 @@ impl YtMusicApp {
                         self.spawn_install_desktop_app(ctx);
                     }
                 }
+                UiAction::UninstallDesktopApp => {
+                    if !self.demo_mode {
+                        self.spawn_uninstall_desktop_app(ctx);
+                    } else {
+                        self.desktop_integration = DesktopIntegrationStatus::Portable;
+                        self.installed_as_app = false;
+                        self.show_toast("Desktop integration removed (demo)", false, false);
+                    }
+                }
                 UiAction::DismissToast => {
                     self.toast = None;
+                }
+                UiAction::QuitApp => {
+                    self.explicit_quit.store(true, Ordering::SeqCst);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.request_repaint();
                 }
             }
         }
@@ -2420,6 +2849,12 @@ impl YtMusicApp {
     // ========================================================================
 
     fn handle_keyboard_shortcuts(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        // Ctrl+Q (or Cmd+Q) always triggers a true full exit, bypassing close-to-tray.
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Q)) {
+            actions.push(UiAction::QuitApp);
+            return;
+        }
+
         // Mouse Back / Forward side buttons work anywhere outside modal
         if !self.auth_modal.open {
             ctx.input(|i| {
@@ -2432,12 +2867,21 @@ impl YtMusicApp {
             });
         }
 
-        // Ctrl+F focuses Search from anywhere (unless auth modal is open).
-        if !self.auth_modal.open
-            && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F))
-        {
-            actions.push(UiAction::Navigate(NavTab::Search));
-            return;
+        // Ctrl+F focuses Search and Ctrl+, opens Settings from anywhere (unless auth modal is open).
+        if !self.auth_modal.open {
+            let mut global_cmd_consumed = false;
+            ctx.input(|i| {
+                if i.modifiers.command && i.key_pressed(egui::Key::F) {
+                    actions.push(UiAction::Navigate(NavTab::Search));
+                    global_cmd_consumed = true;
+                } else if i.modifiers.command && i.key_pressed(egui::Key::Comma) {
+                    actions.push(UiAction::Navigate(NavTab::Settings));
+                    global_cmd_consumed = true;
+                }
+            });
+            if global_cmd_consumed {
+                return;
+            }
         }
 
         // Alt+Left / Alt+Right browser-style navigation history
@@ -2478,27 +2922,37 @@ impl YtMusicApp {
         let vol = self.snapshot.volume;
 
         ctx.input(|i| {
-            if i.key_pressed(egui::Key::Space) {
+            let no_mods = !i.modifiers.alt && !i.modifiers.command;
+            let no_mods_strict = no_mods && !i.modifiers.shift;
+
+            if no_mods && i.key_pressed(egui::Key::Space) {
                 actions.push(UiAction::TogglePlayPause);
             }
-            if !i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft) {
+            if i.modifiers.command && !i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft) {
+                actions.push(UiAction::PrevTrack);
+            } else if no_mods && i.key_pressed(egui::Key::ArrowLeft) {
                 actions.push(UiAction::SeekMs(pos.saturating_sub(5_000)));
             }
-            if !i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight) {
+            if i.modifiers.command && !i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight) {
+                actions.push(UiAction::NextTrack);
+            } else if no_mods && i.key_pressed(egui::Key::ArrowRight) {
                 let target = pos.saturating_add(5_000);
                 let clamped = if dur > 0 { target.min(dur) } else { target };
                 actions.push(UiAction::SeekMs(clamped));
             }
-            if i.key_pressed(egui::Key::ArrowUp) {
+            if no_mods && i.key_pressed(egui::Key::ArrowUp) {
                 actions.push(UiAction::SetVolume((vol + 0.05).clamp(0.0, 1.0)));
             }
-            if i.key_pressed(egui::Key::ArrowDown) {
+            if no_mods && i.key_pressed(egui::Key::ArrowDown) {
                 actions.push(UiAction::SetVolume((vol - 0.05).clamp(0.0, 1.0)));
             }
-            if i.key_pressed(egui::Key::L) {
+            if no_mods_strict && i.key_pressed(egui::Key::M) {
+                actions.push(UiAction::ToggleMute);
+            }
+            if no_mods_strict && i.key_pressed(egui::Key::L) {
                 actions.push(UiAction::ToggleKaraokePanel);
             }
-            if i.key_pressed(egui::Key::Q) {
+            if no_mods_strict && i.key_pressed(egui::Key::Q) {
                 actions.push(UiAction::ToggleQueueDrawer);
             }
         });
@@ -2522,8 +2976,13 @@ impl YtMusicApp {
         };
         let msg = toast.message.clone();
         let suggest_sign_in = toast.suggest_sign_in;
-        let enter_t = (toast.created_at.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
-        let slide_y = (1.0 - enter_t) * 14.0;
+        let remaining = toast.expires_at.saturating_duration_since(now);
+        let (alpha, slide_y, _) = anim::toast_anim_state(
+            toast.created_at.elapsed(),
+            remaining,
+            self.settings.animations_enabled,
+            self.screenshot.is_active(),
+        );
 
         let max_toast_width = (ctx.content_rect().width() - 48.0).clamp(240.0, 560.0);
 
@@ -2535,6 +2994,7 @@ impl YtMusicApp {
             .order(egui::Order::Foreground)
             .fade_in(false)
             .show(ctx, |ui| {
+                ui.multiply_opacity(alpha);
                 Frame::new()
                     .fill(palette.bg_hover)
                     .stroke(Stroke::new(1.2_f32, border))
@@ -2626,6 +3086,7 @@ impl YtMusicApp {
                 }
             }
             self.screenshot.completed = true;
+            self.explicit_quit.store(true, Ordering::SeqCst);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -2641,64 +3102,186 @@ impl YtMusicApp {
             if req_at.elapsed() > Duration::from_secs(8) {
                 tracing::error!("timed out waiting for egui::Event::Screenshot");
                 self.screenshot.completed = true;
+                self.explicit_quit.store(true, Ordering::SeqCst);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
     }
 
     /// Strict zero-waste repaint policy designed for CS2 / low-CPU gaming background playback.
+    /// Continuous playback animations are strictly gated on `is_playing && focused && visible && animations_enabled`.
     fn schedule_repaint(&self, ctx: &egui::Context) {
+        if self.explicit_quit.load(Ordering::SeqCst) {
+            ctx.request_repaint();
+            return;
+        }
+
         if self.screenshot.is_active() {
             ctx.request_repaint();
             return;
         }
 
-        // Minimized window -> ZERO scheduled repaints (0.00% GPU / 0.00% UI CPU while gaming!).
+        // Minimized or hidden in tray -> ZERO scheduled repaints (0.00% GPU / 0.00% UI CPU while gaming!).
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if minimized {
+        if minimized
+            || self.window_hidden.load(Ordering::Relaxed)
+            || !anim::is_window_visible(ctx)
+        {
             return;
         }
 
-        // Smooth 400ms album-art palette crossfade ONLY while transitioning (0 extra repaints once settled).
-        if self.dynamic_theme.is_transitioning() {
-            ctx.request_repaint_after(Duration::from_millis(16));
-            return;
-        }
-
+        let focused = anim::is_window_focused(ctx);
+        let animations_enabled = self.settings.animations_enabled;
         let is_playing = matches!(self.snapshot.status, PlaybackStatus::Playing);
         let is_buffering = matches!(self.snapshot.status, PlaybackStatus::Buffering);
-        let karaoke_visible = self.active_tab == NavTab::Karaoke || self.show_karaoke_panel;
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
 
-        if is_playing && karaoke_visible && !self.demo_mode {
-            ctx.request_repaint_after(Duration::from_millis(33));
-        } else if is_playing && focused && !self.demo_mode {
-            // Smooth ~15 FPS equalizer bars & playback clock when actively viewing the app.
+        // 1. Short finite one-shot UI transitions (strictly bounded, 0 repaints once settled).
+        let has_finite_transition = animations_enabled
+            && (self.dynamic_theme.is_transitioning()
+                || self.view_transition_started.is_some()
+                || anim::has_active_like_pulse(ctx));
+        if has_finite_transition {
+            ctx.request_repaint_after(anim::TRANSITION_REPAINT_INTERVAL);
+            return;
+        }
+
+        // 2. Bounded continuous playback animation (~42 FPS):
+        //    STRICTLY pauses (zero continuous repaints) when unfocused, paused, hidden, or disabled.
+        if anim::should_schedule_playing_repaint(ctx, is_playing, animations_enabled) {
+            ctx.request_repaint_after(anim::PLAYING_REPAINT_INTERVAL);
+            return;
+        }
+
+        // 3. Loading spinners / buffering indicator: only spin while focused & visible.
+        if focused && (is_buffering || self.has_active_spinner()) {
             ctx.request_repaint_after(Duration::from_millis(66));
-        } else if (is_playing && !self.demo_mode) || is_buffering || self.has_active_spinner() {
-            // Unfocused (e.g. visible on 2nd monitor during CS2) or loading -> light 4 FPS cap.
-            ctx.request_repaint_after(Duration::from_millis(250));
-        } else if let Some(toast) = &self.toast {
-            let now = Instant::now();
-            if toast.created_at.elapsed() < Duration::from_millis(180) {
-                ctx.request_repaint_after(Duration::from_millis(16));
-            } else if toast.expires_at > now {
-                ctx.request_repaint_after(toast.expires_at - now);
+            return;
+        }
+
+        // 4. Toast enter/exit fade & debounced volume persistence one-shot wakes
+        //    (take the earliest due wake so `volume_save_due` still fires during an active toast).
+        let now = Instant::now();
+        let toast_delay = self.toast.as_ref().map(|toast| {
+            if now >= toast.expires_at {
+                return Duration::ZERO;
+            }
+            let remaining = toast.expires_at - now;
+            let (_, _, toast_animating) = anim::toast_anim_state(
+                toast.created_at.elapsed(),
+                remaining,
+                animations_enabled,
+                false,
+            );
+            if toast_animating {
+                anim::TRANSITION_REPAINT_INTERVAL
+            } else if animations_enabled && remaining > anim::TOAST_EXIT_DURATION {
+                remaining - anim::TOAST_EXIT_DURATION
+            } else {
+                remaining
+            }
+        });
+        let volume_delay = self
+            .volume_save_due
+            .map(|due| due.saturating_duration_since(now));
+
+        if let Some(delay) = combine_one_shot_repaint_delays(toast_delay, volume_delay) {
+            if delay.is_zero() {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(delay);
             }
         }
-        // When Paused / Stopped & theme settled: NO scheduled repaint at all (0.00% idle CPU!).
+        // When Paused / Stopped / Unfocused / Animations disabled: ZERO continuous repaints!
+    }
+
+    fn render_active_view(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
+        match self.active_tab {
+            NavTab::Discover => views::home::render(self, ui, actions),
+            NavTab::LikedSongs => views::liked::render(self, ui, actions),
+            NavTab::Playlists => views::playlists::render(self, ui, actions),
+            NavTab::Search => views::search::render(self, ui, actions),
+            NavTab::Karaoke => views::lyrics::render_full(self, ui, actions),
+            NavTab::Artist => views::artist::render(self, ui, actions),
+            NavTab::Settings => views::settings::render(self, ui, actions),
+        }
     }
 }
 
 impl eframe::App for YtMusicApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        self.window_minimized.store(minimized, Ordering::Relaxed);
+        let (minimized, focused, close_requested) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.minimized.unwrap_or(false),
+                vp.focused.unwrap_or(false),
+                vp.close_requested(),
+            )
+        });
 
+        // Handle explicit quit (from tray "Quit Resona", Ctrl+Q, updater, or screenshot) or
+        // intercept window close button when `close_to_tray` is active.
+        if self.explicit_quit.load(Ordering::SeqCst) {
+            if !close_requested {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
+            }
+        } else if close_requested {
+            match tray::evaluate_close_request(
+                self.settings.close_to_tray,
+                self.tray.is_available(),
+                false,
+                self.screenshot.is_active(),
+            ) {
+                CloseDecision::HideToTray => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.tray.mark_window_hidden(&self.snapshot);
+                    self.tray.wake_target().hide_window();
+                }
+                CloseDecision::AllowClose => {}
+            }
+        }
+
+        let prev_minimized = self.window_minimized.swap(minimized, Ordering::Relaxed);
+        // If the window was restored externally (e.g. dock/taskbar/Alt+Tab rather than tray),
+        // reconcile `window_hidden` after a brief grace window so tray menu returns to "Hide Resona".
+        if self.window_hidden.load(Ordering::SeqCst)
+            && !close_requested
+            && focused
+            && !minimized
+            && self
+                .tray
+                .elapsed_since_hide()
+                .is_some_and(|d| d > Duration::from_millis(500))
+        {
+            self.tray.mark_window_shown(&self.snapshot);
+        } else if prev_minimized != minimized {
+            self.tray.sync_from_snapshot(&self.snapshot);
+        }
+
+        let window_visible = !minimized && !self.window_hidden.load(Ordering::Relaxed);
+        let suppress_anim = !window_visible;
+        self.flush_debounced_volume_save(suppress_anim);
         self.sync_audio_state(ctx);
+        let is_playing = matches!(self.snapshot.status, PlaybackStatus::Playing);
+        anim::sync_frame_state(
+            ctx,
+            self.settings.animations_enabled,
+            self.screenshot.is_active(),
+            window_visible,
+        );
+
+        let smooth_progress_active = !self.demo_mode
+            && anim::should_animate_playing(ctx, is_playing, self.settings.animations_enabled);
+        self.cached_position_ms = self.smooth_progress.sample_ms(
+            self.snapshot.duration_ms,
+            is_playing,
+            smooth_progress_active,
+            Instant::now(),
+        );
+
         self.drain_async_results(ctx);
         self.art_cache.poll(ctx);
-        self.sync_dynamic_theme(ctx, minimized);
+        self.sync_dynamic_theme(ctx, suppress_anim);
 
         let mut actions = Vec::new();
         self.handle_keyboard_shortcuts(ctx, &mut actions);
@@ -2716,19 +3299,37 @@ impl eframe::App for YtMusicApp {
             views::lyrics::render_side_panel(self, ctx, &mut actions);
         }
 
-        // 4. Primary content canvas with album-art-matched ambient wash
+        // 4. Primary content canvas with album-art-matched ambient wash & crisp ~130ms view fade
         let palette = self.palette();
         egui::CentralPanel::default()
             .frame(Frame::new().fill(palette.bg_canvas).inner_margin(Margin::ZERO))
             .show(ctx, |ui| {
-                theme::paint_canvas_ambient_wash(ui.painter(), ui.max_rect(), &palette);
-                match self.active_tab {
-                    NavTab::Discover => views::home::render(self, ui, &mut actions),
-                    NavTab::LikedSongs => views::liked::render(self, ui, &mut actions),
-                    NavTab::Playlists => views::playlists::render(self, ui, &mut actions),
-                    NavTab::Search => views::search::render(self, ui, &mut actions),
-                    NavTab::Karaoke => views::lyrics::render_full(self, ui, &mut actions),
-                    NavTab::Artist => views::artist::render(self, ui, &mut actions),
+                let full_rect = ui.max_rect();
+                theme::paint_canvas_ambient_wash(ui.painter(), full_rect, &palette);
+
+                let (view_opacity, view_offset_y, transition_active) =
+                    if let Some(started) = self.view_transition_started {
+                        let state = anim::view_transition_state(
+                            started.elapsed(),
+                            self.settings.animations_enabled,
+                            self.screenshot.is_active(),
+                        );
+                        if !state.2 {
+                            self.view_transition_started = None;
+                        }
+                        state
+                    } else {
+                        (1.0, 0.0, false)
+                    };
+
+                if transition_active {
+                    let shifted = full_rect.translate(Vec2::new(0.0, view_offset_y));
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(shifted));
+                    child.set_clip_rect(full_rect.intersect(ui.clip_rect()));
+                    child.multiply_opacity(view_opacity);
+                    self.render_active_view(&mut child, &mut actions);
+                } else {
+                    self.render_active_view(ui, &mut actions);
                 }
             });
 
@@ -2760,19 +3361,91 @@ impl eframe::App for YtMusicApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_debounced_volume_save(true);
         self.cancel_browser_sign_in();
+        self.tray.shutdown();
         self.engine.send(AudioCommand::Shutdown);
     }
 }
 
-/// Event-driven Tokio bridge that wakes the UI thread whenever `audio-engine`
-/// publishes a state snapshot or discrete event — suppressed while minimized for 0% CS2 overhead.
+/// Selects the earliest non-`None` one-shot wake delay across concurrent toast and debounced
+/// persistence timers so neither starves the other while preserving zero idle polling.
+fn combine_one_shot_repaint_delays(
+    toast_delay: Option<Duration>,
+    volume_save_delay: Option<Duration>,
+) -> Option<Duration> {
+    match (toast_delay, volume_save_delay) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Decides whether radio tracks returned by `/next` should be appended to the queue.
+fn should_enqueue_radio_tracks(
+    autoplay_radio: bool,
+    pending_radio_for: Option<&str>,
+    last_autoplayed_track_id: Option<&str>,
+    video_id: &str,
+    snapshot: &PlaybackSnapshot,
+) -> bool {
+    if !autoplay_radio {
+        return false;
+    }
+    if pending_radio_for == Some(video_id) {
+        return true;
+    }
+    if snapshot.repeat != RepeatMode::Off {
+        return false;
+    }
+    if last_autoplayed_track_id == Some(video_id) {
+        return false;
+    }
+    let is_current = snapshot
+        .current_track
+        .as_ref()
+        .is_some_and(|t| t.video_id == video_id);
+    let at_queue_end = !snapshot.queue.is_empty()
+        && snapshot.queue_index == Some(snapshot.queue.len() - 1);
+    is_current && at_queue_end
+}
+
+/// Deduplicates incoming radio tracks against the active queue and caps batch length.
+fn filter_radio_tracks(
+    existing_queue: &[Track],
+    seed_video_id: &str,
+    incoming: Vec<Track>,
+) -> Vec<Track> {
+    let mut seen: HashSet<String> = existing_queue
+        .iter()
+        .map(|t| t.video_id.clone())
+        .collect();
+    seen.insert(seed_video_id.to_owned());
+
+    let mut out = Vec::new();
+    for track in incoming {
+        if seen.insert(track.video_id.clone()) {
+            out.push(track);
+            if out.len() >= MAX_AUTOPLAY_RADIO_TRACKS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Event-driven Tokio bridge that keeps system tray metadata continuously synchronized
+/// (even while hidden/minimized) and wakes the UI thread when visible — suppressed while
+/// minimized or hidden in tray for 0% CS2 overhead.
 fn spawn_audio_wake_bridge(
     rt_handle: &Handle,
     mut snapshot_rx: watch::Receiver<PlaybackSnapshot>,
     mut event_rx: broadcast::Receiver<AudioEvent>,
     ctx: egui::Context,
     window_minimized: Arc<AtomicBool>,
+    window_hidden: Arc<AtomicBool>,
+    tray: TrayController,
 ) {
     rt_handle.spawn(async move {
         loop {
@@ -2781,7 +3454,11 @@ fn spawn_audio_wake_bridge(
                     if res.is_err() {
                         break;
                     }
-                    if !window_minimized.load(Ordering::Relaxed) {
+                    let snap = snapshot_rx.borrow_and_update().clone();
+                    tray.sync_from_snapshot(&snap);
+                    if !window_minimized.load(Ordering::Relaxed)
+                        && !window_hidden.load(Ordering::Relaxed)
+                    {
                         ctx.request_repaint();
                     }
                 }
@@ -2789,7 +3466,9 @@ fn spawn_audio_wake_bridge(
                     match res {
                         Ok(AudioEvent::Snapshot(_)) => {}
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                            if !window_minimized.load(Ordering::Relaxed) {
+                            if !window_minimized.load(Ordering::Relaxed)
+                                && !window_hidden.load(Ordering::Relaxed)
+                            {
                                 ctx.request_repaint();
                             }
                         }
@@ -2799,4 +3478,137 @@ fn spawn_audio_wake_bridge(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stub_track(id: &str) -> Track {
+        Track {
+            video_id: id.to_owned(),
+            title: format!("Track {id}"),
+            ..Track::default()
+        }
+    }
+
+    #[test]
+    fn autoplay_radio_gating_respects_setting_and_repeat_mode() {
+        let t1 = stub_track("v1");
+        let t2 = stub_track("v2");
+        let snapshot_end = PlaybackSnapshot {
+            current_track: Some(t2.clone()),
+            queue: vec![t1.clone(), t2.clone()],
+            queue_index: Some(1),
+            repeat: RepeatMode::Off,
+            ..PlaybackSnapshot::default()
+        };
+
+        // Disabled -> never enqueues, even when pending_radio_for matches
+        assert!(!should_enqueue_radio_tracks(
+            false,
+            Some("v2"),
+            None,
+            "v2",
+            &snapshot_end
+        ));
+
+        // Enabled + pending radio -> enqueues
+        assert!(should_enqueue_radio_tracks(
+            true,
+            Some("v2"),
+            None,
+            "v2",
+            &snapshot_end
+        ));
+
+        // Enabled + at end of queue with RepeatMode::Off -> enqueues
+        assert!(should_enqueue_radio_tracks(
+            true,
+            None,
+            None,
+            "v2",
+            &snapshot_end
+        ));
+
+        // Already autoplayed for same tail track -> does not duplicate
+        assert!(!should_enqueue_radio_tracks(
+            true,
+            None,
+            Some("v2"),
+            "v2",
+            &snapshot_end
+        ));
+
+        // Repeat All enabled -> does not pollute repeating playlist with radio tracks
+        let mut repeating = snapshot_end.clone();
+        repeating.repeat = RepeatMode::All;
+        assert!(!should_enqueue_radio_tracks(
+            true,
+            None,
+            None,
+            "v2",
+            &repeating
+        ));
+
+        // Middle of queue (not last track) -> does not append early
+        let mid_queue = PlaybackSnapshot {
+            current_track: Some(t1.clone()),
+            queue: vec![t1, t2],
+            queue_index: Some(0),
+            repeat: RepeatMode::Off,
+            ..PlaybackSnapshot::default()
+        };
+        assert!(!should_enqueue_radio_tracks(
+            true,
+            None,
+            None,
+            "v1",
+            &mid_queue
+        ));
+    }
+
+    #[test]
+    fn filter_radio_tracks_deduplicates_against_queue_and_seed() {
+        let queue = vec![stub_track("v1"), stub_track("v2")];
+        let incoming = vec![
+            stub_track("v2"),
+            stub_track("v3"),
+            stub_track("v1"),
+            stub_track("v3"),
+            stub_track("v4"),
+        ];
+        let filtered = filter_radio_tracks(&queue, "v2", incoming);
+        let ids: Vec<&str> = filtered.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["v3", "v4"]);
+    }
+
+    #[test]
+    fn combine_one_shot_repaint_delays_picks_earliest_active_timer() {
+        assert_eq!(combine_one_shot_repaint_delays(None, None), None);
+        assert_eq!(
+            combine_one_shot_repaint_delays(Some(Duration::from_secs(3)), None),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            combine_one_shot_repaint_delays(None, Some(Duration::from_millis(400))),
+            Some(Duration::from_millis(400))
+        );
+        // Volume debounce (400ms) must fire ahead of a concurrent 3.5s toast sleep.
+        assert_eq!(
+            combine_one_shot_repaint_delays(
+                Some(Duration::from_millis(3500)),
+                Some(Duration::from_millis(400)),
+            ),
+            Some(Duration::from_millis(400))
+        );
+        // Active toast enter/exit frame (16ms) wakes ahead of a 400ms volume debounce.
+        assert_eq!(
+            combine_one_shot_repaint_delays(
+                Some(Duration::from_millis(16)),
+                Some(Duration::from_millis(400)),
+            ),
+            Some(Duration::from_millis(16))
+        );
+    }
 }

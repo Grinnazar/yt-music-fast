@@ -5,6 +5,7 @@ use egui::{
     StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
+use crate::anim;
 use crate::theme::{self, AlbumPalette};
 
 /// Crisp DPI-independent vector icons painted directly with `egui::Painter`.
@@ -48,6 +49,10 @@ pub enum Icon {
     ChevronUp,
     Check,
     Download,
+    Settings,
+    Folder,
+    Trash,
+    ExternalLink,
 }
 
 /// Paint a crisp vector icon inside `rect` using `color`.
@@ -507,11 +512,87 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 stroke,
             ));
         }
+        Icon::Settings => {
+            // Crisp 8-tooth precision studio gear icon
+            let ring_r = s * 0.23;
+            let tooth_in = s * 0.28;
+            let tooth_out = s * 0.40;
+            let tooth_stroke = Stroke::new((s * 0.135).clamp(1.5, 2.6), color);
+            painter.circle_stroke(c, ring_r, stroke);
+            for i in 0..8 {
+                let a = (i as f32 / 8.0) * TAU;
+                let dir = vec2(a.cos(), a.sin());
+                painter.line_segment([c + dir * tooth_in, c + dir * tooth_out], tooth_stroke);
+            }
+            painter.circle_filled(c, s * 0.08, color);
+        }
+        Icon::Folder => {
+            // Clean minimal folder silhouette
+            let pts = vec![
+                pos2(c.x - s * 0.36, c.y - s * 0.26),
+                pos2(c.x - s * 0.06, c.y - s * 0.26),
+                pos2(c.x + s * 0.02, c.y - s * 0.14),
+                pos2(c.x + s * 0.36, c.y - s * 0.14),
+                pos2(c.x + s * 0.36, c.y + s * 0.28),
+                pos2(c.x - s * 0.36, c.y + s * 0.28),
+            ];
+            painter.add(Shape::closed_line(pts, stroke));
+        }
+        Icon::Trash => {
+            // Crisp minimal trash can icon
+            painter.line_segment(
+                [pos2(c.x - s * 0.34, c.y - s * 0.20), pos2(c.x + s * 0.34, c.y - s * 0.20)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x - s * 0.12, c.y - s * 0.32), pos2(c.x + s * 0.12, c.y - s * 0.32)],
+                stroke,
+            );
+            let body = vec![
+                pos2(c.x - s * 0.24, c.y - s * 0.18),
+                pos2(c.x - s * 0.20, c.y + s * 0.32),
+                pos2(c.x + s * 0.20, c.y + s * 0.32),
+                pos2(c.x + s * 0.24, c.y - s * 0.18),
+            ];
+            painter.add(Shape::line(body, stroke));
+            painter.line_segment(
+                [pos2(c.x - s * 0.08, c.y - s * 0.06), pos2(c.x - s * 0.07, c.y + s * 0.20)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x + s * 0.08, c.y - s * 0.06), pos2(c.x + s * 0.07, c.y + s * 0.20)],
+                stroke,
+            );
+        }
+        Icon::ExternalLink => {
+            // Box + diagonal outbound arrow
+            let box_pts = vec![
+                pos2(c.x - s * 0.02, c.y - s * 0.28),
+                pos2(c.x - s * 0.30, c.y - s * 0.28),
+                pos2(c.x - s * 0.30, c.y + s * 0.30),
+                pos2(c.x + s * 0.28, c.y + s * 0.30),
+                pos2(c.x + s * 0.28, c.y + s * 0.02),
+            ];
+            painter.add(Shape::line(box_pts, stroke));
+            painter.line_segment(
+                [pos2(c.x - s * 0.04, c.y + s * 0.04), pos2(c.x + s * 0.30, c.y - s * 0.30)],
+                stroke,
+            );
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x + s * 0.08, c.y - s * 0.30),
+                    pos2(c.x + s * 0.30, c.y - s * 0.30),
+                    pos2(c.x + s * 0.30, c.y - s * 0.08),
+                ],
+                stroke,
+            ));
+        }
     }
 }
 
 /// Paints 3 sleek vertical studio equalizer bars inside `rect` using `color`.
-/// Animates organically when `playing == true`; shows clean balanced static bars when paused.
+/// Delegates to the unified organic wave math in `crate::anim`.
+#[allow(dead_code)]
 pub fn paint_equalizer_bars(
     painter: &Painter,
     rect: Rect,
@@ -519,39 +600,8 @@ pub fn paint_equalizer_bars(
     playing: bool,
     time_secs: f64,
 ) {
-    let w = rect.width();
-    let h = rect.height();
-    if w <= 2.0 || h <= 2.0 {
-        return;
-    }
-
-    let bar_w = (w * 0.22).clamp(2.2, 4.0);
-    let gap = ((w - bar_w * 3.0) * 0.5).clamp(1.6, 3.5);
-    let total_w = bar_w * 3.0 + gap * 2.0;
-    let start_x = rect.center().x - total_w * 0.5;
-    let bottom_y = rect.max.y;
-
-    let heights: [f32; 3] = if playing {
-        let t = time_secs as f32;
-        [
-            0.28 + 0.68 * ((t * 5.6).sin() * 0.5 + 0.5) * 0.72
-                + 0.28 * ((t * 9.1 + 0.8).sin() * 0.5 + 0.5),
-            0.34 + 0.64 * ((t * 6.8 + 1.9).sin() * 0.5 + 0.5) * 0.74
-                + 0.26 * ((t * 11.3 + 2.4).cos() * 0.5 + 0.5),
-            0.24 + 0.72 * ((t * 5.1 + 3.7).sin() * 0.5 + 0.5) * 0.70
-                + 0.30 * ((t * 8.4 + 4.1).sin() * 0.5 + 0.5),
-        ]
-    } else {
-        [0.40, 0.78, 0.54]
-    };
-
-    let cr = CornerRadius::same((bar_w * 0.45).round().max(1.0) as u8);
-    for (i, frac) in heights.iter().enumerate() {
-        let bar_h = (h * frac.clamp(0.18, 1.0)).max(2.5);
-        let x = start_x + i as f32 * (bar_w + gap);
-        let bar_rect = Rect::from_min_max(pos2(x, bottom_y - bar_h), pos2(x + bar_w, bottom_y));
-        painter.rect_filled(bar_rect, cr, color);
-    }
+    let heights = anim::eq_bar_heights(time_secs, if playing { 1.0 } else { 0.0 });
+    anim::paint_eq_bars_with_heights(painter, rect, color, heights);
 }
 
 fn paint_sound_wave(painter: &Painter, origin: Pos2, r: f32, stroke: Stroke) {
@@ -649,7 +699,8 @@ fn paint_heart(
     }
 }
 
-/// Interactive circular vector icon button with smooth hover halo, subtle scale feedback, and tooltip.
+/// Interactive circular vector icon button with smooth hover fill/color lerp,
+/// restrained tactile press scale (`0.94` pressed -> `1.0` rest), and tooltip.
 #[allow(clippy::too_many_arguments)]
 pub fn icon_button(
     ui: &mut Ui,
@@ -661,6 +712,58 @@ pub fn icon_button(
     active_bg: Option<Color32>,
     tooltip: &str,
 ) -> Response {
+    icon_button_with_pulse(
+        ui,
+        icon,
+        button_size,
+        icon_size,
+        color,
+        hover_color,
+        active_bg,
+        tooltip,
+        None,
+    )
+}
+
+/// Interactive Like icon button that adds a crisp one-shot pulse + subtle accent ring
+/// whenever `pulse_video_id` is toggled to Liked.
+#[allow(clippy::too_many_arguments)]
+pub fn like_icon_button(
+    ui: &mut Ui,
+    icon: Icon,
+    button_size: f32,
+    icon_size: f32,
+    color: Color32,
+    hover_color: Color32,
+    active_bg: Option<Color32>,
+    tooltip: &str,
+    pulse_video_id: &str,
+) -> Response {
+    icon_button_with_pulse(
+        ui,
+        icon,
+        button_size,
+        icon_size,
+        color,
+        hover_color,
+        active_bg,
+        tooltip,
+        Some(pulse_video_id),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn icon_button_with_pulse(
+    ui: &mut Ui,
+    icon: Icon,
+    button_size: f32,
+    icon_size: f32,
+    color: Color32,
+    hover_color: Color32,
+    active_bg: Option<Color32>,
+    tooltip: &str,
+    pulse_video_id: Option<&str>,
+) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(button_size), Sense::click());
     let enabled = ui.is_enabled();
     let response = if enabled {
@@ -671,7 +774,9 @@ pub fn icon_button(
 
     if ui.is_rect_visible(rect) {
         let hovered = enabled && response.hovered();
-        let hover_t = ui.ctx().animate_bool_with_time(response.id, hovered, 0.12);
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let hover_t = anim::hover_t(ui.ctx(), response.id.with("ib_h"), hovered);
+        let press_scale = anim::press_scale(ui.ctx(), response.id.with("ib_p"), pressed);
 
         let base_bg = active_bg.unwrap_or(Color32::TRANSPARENT);
         let hover_bg = ui.visuals().widgets.hovered.bg_fill;
@@ -686,11 +791,32 @@ pub fn icon_button(
         };
 
         if bg != Color32::TRANSPARENT {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same((button_size * 0.5) as u8), bg);
+            let bg_rect = Rect::from_center_size(rect.center(), rect.size() * press_scale);
+            ui.painter().rect_filled(
+                bg_rect,
+                CornerRadius::same((button_size * 0.5) as u8),
+                bg,
+            );
         }
 
-        let scale = 1.0 + hover_t * 0.07;
+        // Optional crisp one-shot Like pulse (scale pop + subtle fading concentric ring)
+        let mut pulse_scale = 1.0_f32;
+        if let Some(vid) = pulse_video_id {
+            if let Some(pulse_t) = anim::sample_like_pulse(ui.ctx(), vid) {
+                let (s, ring_mult, ring_alpha) = anim::like_pulse_curve(pulse_t);
+                pulse_scale = s;
+                let ring_a = (ring_alpha * 115.0).round() as u8;
+                if ring_a > 1 {
+                    ui.painter().circle_stroke(
+                        rect.center(),
+                        (button_size * 0.42) * ring_mult,
+                        Stroke::new(1.3_f32, theme::with_alpha(hover_color, ring_a)),
+                    );
+                }
+            }
+        }
+
+        let scale = (1.0 + hover_t * 0.05) * press_scale * pulse_scale;
         let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size * scale));
         let fg = if !enabled {
             theme::with_alpha(color, 155)
@@ -709,7 +835,7 @@ pub fn icon_button(
     }
 }
 
-/// Circular primary Play/Pause transport button tinted by `AlbumPalette` with tactile hover halo & WCAG icon.
+/// Circular primary Play/Pause transport button tinted by `AlbumPalette` with tactile hover/press & WCAG icon.
 pub fn play_circle_button(
     ui: &mut Ui,
     palette: &AlbumPalette,
@@ -723,20 +849,26 @@ pub fn play_circle_button(
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let hovered = response.hovered();
-        let hover_t = ui.ctx().animate_bool_with_time(response.id, hovered, 0.13);
+        let pressed = response.is_pointer_button_down_on();
+        let hover_t = anim::hover_t_with_duration(ui.ctx(), response.id.with("pb_h"), hovered, 0.13);
+        let press_scale = anim::press_scale(ui.ctx(), response.id.with("pb_p"), pressed);
         let fill = theme::blend_rgb(palette.primary, palette.primary_hover, hover_t);
-        let r = diameter * 0.5 * (1.0 + hover_t * 0.045);
+        let r = diameter * 0.5 * (1.0 + hover_t * 0.04) * press_scale;
 
-        // Luminous dynamic accent outer halo
+        // Subtle dynamic accent outer halo
         painter.circle_filled(
             rect.center(),
-            r + 2.0 + hover_t * 3.0,
-            palette.primary_alpha((32.0 + hover_t * 48.0).round() as u8),
+            r + 1.8 + hover_t * 2.6,
+            palette.primary_alpha((26.0 + hover_t * 44.0).round() as u8),
         );
         painter.circle_filled(rect.center(), r, fill);
 
         if buffering {
-            let t = ui.input(|i| i.time) as f32;
+            let t = if anim::animations_enabled(ui.ctx()) && anim::is_window_focused(ui.ctx()) {
+                anim::anim_time(ui.ctx()) as f32
+            } else {
+                0.0
+            };
             let ring_r = r + 3.0;
             let mut arc = Vec::with_capacity(14);
             for i in 0..=12 {
@@ -753,7 +885,7 @@ pub fn play_circle_button(
         let offset_x = if playing { 0.0 } else { diameter * 0.04 };
         let icon_rect = Rect::from_center_size(
             pos2(rect.center().x + offset_x, rect.center().y),
-            Vec2::splat(diameter * 0.48),
+            Vec2::splat(diameter * 0.48 * press_scale),
         );
         paint_icon(painter, icon_rect, icon, palette.on_primary);
     }

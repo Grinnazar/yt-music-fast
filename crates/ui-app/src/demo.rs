@@ -17,6 +17,7 @@ pub enum DemoView {
     Artist,
     Auth,
     Style,
+    Settings,
 }
 
 impl DemoView {
@@ -30,6 +31,7 @@ impl DemoView {
             "artist" => Some(Self::Artist),
             "auth" | "login" | "signin" => Some(Self::Auth),
             "style" | "theme" | "styles" => Some(Self::Style),
+            "settings" | "prefs" | "preferences" => Some(Self::Settings),
             _ => None,
         }
     }

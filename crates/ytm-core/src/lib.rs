@@ -249,6 +249,54 @@ impl Lyrics {
     }
 }
 
+/// Preferred streaming audio quality tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AudioQuality {
+    /// Best balanced default (256 kbps AAC when available, otherwise 128 kbps AAC).
+    #[default]
+    Auto,
+    /// Prefer highest available playable bitrate (256 kbps+ AAC).
+    High,
+    /// Bandwidth-saving stream (~128 kbps AAC, avoiding larger 256 kbps streams).
+    Normal,
+}
+
+impl AudioQuality {
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::High, Self::Normal];
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::High => "High",
+            Self::Normal => "Normal",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Auto => "Balanced default (up to 256 kbps AAC)",
+            Self::High => "Highest available bitrate (256 kbps AAC+)",
+            Self::Normal => "Bandwidth saver (~128 kbps AAC)",
+        }
+    }
+
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::High => 1,
+            Self::Normal => 2,
+        }
+    }
+
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::High,
+            2 => Self::Normal,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Queue repeat behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RepeatMode {

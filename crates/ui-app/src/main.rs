@@ -3,12 +3,14 @@
     windows_subsystem = "windows"
 )]
 
+mod anim;
 mod app;
 mod art_cache;
 mod demo;
 mod icons;
 mod install;
 mod theme;
+mod tray;
 mod updater;
 mod views;
 
@@ -63,14 +65,14 @@ where
                 .ok_or_else(|| "missing view name after --demo-view".to_owned())?;
             let view = DemoView::parse(&val).ok_or_else(|| {
                 format!(
-                    "unknown --demo-view '{val}'; expected home, liked, playlists, search, karaoke, artist, auth, or style"
+                    "unknown --demo-view '{val}'; expected home, liked, playlists, search, karaoke, artist, auth, style, or settings"
                 )
             })?;
             opts.demo_view = Some(view);
         } else if let Some(val) = arg.strip_prefix("--demo-view=") {
             let view = DemoView::parse(val).ok_or_else(|| {
                 format!(
-                    "unknown --demo-view '{val}'; expected home, liked, playlists, search, karaoke, artist, auth, or style"
+                    "unknown --demo-view '{val}'; expected home, liked, playlists, search, karaoke, artist, auth, style, or settings"
                 )
             })?;
             opts.demo_view = Some(view);
@@ -108,7 +110,7 @@ fn print_usage() {
          \t--install                                                  Install desktop entry, icons & shortcuts\n\
          \t--uninstall                                                Remove desktop entry, icons & shortcuts\n\
          \t--screenshot <path>                                        Render, save PNG screenshot, and exit\n\
-         \t--demo-view <home|liked|playlists|search|karaoke|artist|auth|style>\n\
+         \t--demo-view <home|liked|playlists|search|karaoke|artist|auth|style|settings>\n\
          \t                                                           Seed deterministic demo data for UI preview\n\
          \t--demo-cover <indigo|emerald|amber|crimson|magenta|cyan|teal|violet|black|silver>\n\
          \t                                                           Override active demo album cover color\n\
@@ -199,6 +201,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 engine,
                 snapshot_rx,
                 event_rx,
+                window_handle,
                 cli,
             )))
         }),
@@ -270,5 +273,16 @@ mod tests {
         assert!(
             parse_cli_args(["resona".into(), "--demo-cover".into(), "neon".into()]).is_err()
         );
+
+        let settings_out = parse_cli_args([
+            "resona".into(),
+            "--demo-view".into(),
+            "settings".into(),
+        ])
+        .expect("parse settings demo view");
+        assert!(matches!(
+            settings_out,
+            ParseOutcome::Run(opts) if opts.demo_view == Some(DemoView::Settings)
+        ));
     }
 }

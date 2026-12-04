@@ -68,3 +68,19 @@ impl AudioEngineHandle {
         self.snapshot_rx.borrow().clone()
     }
 }
+
+/// Human-readable summary of the native audio output backend and decoder pipeline.
+pub fn audio_backend_summary() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "PipeWire / PulseAudio (ALSA fallback) · Symphonia"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "WASAPI (Shared Mode) · Symphonia"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        "Symphonia Pure-Rust Audio Pipeline"
+    }
+}

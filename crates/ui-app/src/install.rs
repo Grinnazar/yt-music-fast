@@ -1,16 +1,35 @@
-//! Native OS desktop registration (`--install` / `--uninstall` and in-app Install button).
+//! Native OS desktop registration (`--install` / `--uninstall`, in-app Install button,
+//! login autostart registration, and config folder launcher).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 const RESONA_SVG: &[u8] = include_bytes!("../../../assets/icons/resona.svg");
 #[cfg(target_os = "linux")]
 const RESONA_PNG_256: &[u8] = include_bytes!("../../../assets/icons/resona-256.png");
 
+/// Granular desktop registration status shown in Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum DesktopIntegrationStatus {
+    /// Running from a system package location (e.g. `/usr/bin/resona` via RPM).
+    InstalledSystem,
+    /// Installed into the user's application directory (`~/.local/bin` or `%LOCALAPPDATA%\Resona`).
+    InstalledUser,
+    /// Running as a portable standalone binary.
+    Portable,
+}
+
 /// Returns `true` if the current executable is running from a standard installed app location
 /// and (on Linux) has a desktop entry registered.
+#[allow(dead_code)]
 pub fn is_installed_as_app() -> bool {
     platform::is_installed_as_app()
+}
+
+/// Returns the detailed desktop integration state for Settings display.
+pub fn desktop_integration_status() -> DesktopIntegrationStatus {
+    platform::desktop_integration_status()
 }
 
 /// Registers Resona as a native desktop application (binary copy, icons, desktop entry / shortcuts,
@@ -24,15 +43,40 @@ pub fn uninstall_app() -> Result<String, String> {
     platform::uninstall_app()
 }
 
+/// Enables or disables automatic launch of Resona at OS user login.
+pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+    platform::set_launch_at_login(enabled)
+}
+
+/// Returns `true` if Resona is currently registered to launch at login.
+#[allow(dead_code)]
+pub fn is_launch_at_login_enabled() -> bool {
+    platform::is_launch_at_login_enabled()
+}
+
+/// Opens Resona's configuration directory in the system file manager (creating it first if missing).
+pub fn open_config_folder() -> Result<PathBuf, String> {
+    let dir = ytm_api::auth::config_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create config directory {}: {e}", dir.display()))?;
+    platform::open_directory(&dir)?;
+    Ok(dir)
+}
+
 #[cfg(any(target_os = "linux", test))]
-fn format_desktop_entry(exec_path: &Path) -> String {
+fn format_exec_field(exec_path: &Path) -> String {
     let raw = exec_path.to_string_lossy();
-    let exec_field = if raw.contains([' ', '\t', '"', '\\']) {
+    if raw.contains([' ', '\t', '"', '\\']) {
         let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
         format!("\"{escaped}\"")
     } else {
         raw.into_owned()
-    };
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn format_desktop_entry(exec_path: &Path) -> String {
+    let exec_field = format_exec_field(exec_path);
 
     format!(
         "[Desktop Entry]\n\
@@ -48,6 +92,55 @@ fn format_desktop_entry(exec_path: &Path) -> String {
          Terminal=false\n\
          StartupNotify=true\n"
     )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn format_autostart_desktop_entry(exec_path: &Path) -> String {
+    let exec_field = format_exec_field(exec_path);
+
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Resona\n\
+         GenericName=Music Player\n\
+         Comment=Native YouTube Music Studio\n\
+         Exec={exec_field}\n\
+         Icon=resona\n\
+         Terminal=false\n\
+         X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn set_linux_autostart_in_dir(
+    autostart_dir: &Path,
+    exec_path: &Path,
+    enabled: bool,
+) -> Result<(), String> {
+    let entry_path = autostart_dir.join("resona.desktop");
+    if enabled {
+        std::fs::create_dir_all(autostart_dir)
+            .map_err(|e| format!("Failed to create {}: {e}", autostart_dir.display()))?;
+        let tmp_path = autostart_dir.join(".resona.desktop.tmp");
+        std::fs::write(&tmp_path, format_autostart_desktop_entry(exec_path))
+            .map_err(|e| format!("Failed to write {}: {e}", entry_path.display()))?;
+        std::fs::rename(&tmp_path, &entry_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("Failed to install {}: {e}", entry_path.display())
+        })?;
+    } else if let Err(err) = std::fs::remove_file(&entry_path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("Failed to remove {}: {err}", entry_path.display()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn format_windows_run_value(exec_path: &Path) -> String {
+    let raw = exec_path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    format!("\"{stripped}\"")
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -78,9 +171,12 @@ mod platform {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
-    use super::{format_desktop_entry, RESONA_PNG_256, RESONA_SVG};
+    use super::{
+        DesktopIntegrationStatus, RESONA_PNG_256, RESONA_SVG, format_desktop_entry,
+        set_linux_autostart_in_dir,
+    };
 
     fn home_dir() -> Result<PathBuf, String> {
         if let Some(base) = directories::BaseDirs::new() {
@@ -89,6 +185,16 @@ mod platform {
         std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or_else(|| "Could not determine HOME directory.".to_owned())
+    }
+
+    fn autostart_dir() -> Result<PathBuf, String> {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            let p = PathBuf::from(xdg);
+            if !p.as_os_str().is_empty() {
+                return Ok(p.join("autostart"));
+            }
+        }
+        Ok(home_dir()?.join(".config/autostart"))
     }
 
     fn same_path(a: &Path, b: &Path) -> bool {
@@ -101,30 +207,61 @@ mod platform {
         }
     }
 
-    pub(super) fn is_installed_as_app() -> bool {
+    pub(super) fn desktop_integration_status() -> DesktopIntegrationStatus {
         let Ok(exe) = std::env::current_exe() else {
-            return false;
+            return DesktopIntegrationStatus::Portable;
         };
         let Ok(home) = home_dir() else {
-            return false;
+            return DesktopIntegrationStatus::Portable;
         };
 
-        let local_bin = home.join(".local/bin/resona");
         let canonical_exe = fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
-
-        let in_installed_location = canonical_exe.starts_with("/usr/bin")
+        let is_system_bin = canonical_exe.starts_with("/usr/bin")
             || canonical_exe.starts_with("/usr/local/bin")
             || exe.starts_with("/usr/bin")
-            || exe.starts_with("/usr/local/bin")
-            || same_path(&exe, &local_bin);
-
-        if !in_installed_location {
-            return false;
-        }
+            || exe.starts_with("/usr/local/bin");
 
         let user_desktop = home.join(".local/share/applications/resona.desktop");
         let sys_desktop = Path::new("/usr/share/applications/resona.desktop");
-        user_desktop.is_file() || sys_desktop.is_file()
+
+        if is_system_bin && (sys_desktop.is_file() || user_desktop.is_file()) {
+            return DesktopIntegrationStatus::InstalledSystem;
+        }
+
+        let local_bin = home.join(".local/bin/resona");
+        if same_path(&exe, &local_bin) && user_desktop.is_file() {
+            return DesktopIntegrationStatus::InstalledUser;
+        }
+
+        DesktopIntegrationStatus::Portable
+    }
+
+    pub(super) fn is_installed_as_app() -> bool {
+        !matches!(desktop_integration_status(), DesktopIntegrationStatus::Portable)
+    }
+
+    pub(super) fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+        let dir = autostart_dir()?;
+        let exec_path = std::env::current_exe()
+            .map_err(|e| format!("Could not locate current executable: {e}"))?;
+        set_linux_autostart_in_dir(&dir, &exec_path, enabled)
+    }
+
+    pub(super) fn is_launch_at_login_enabled() -> bool {
+        autostart_dir()
+            .map(|dir| dir.join("resona.desktop").is_file())
+            .unwrap_or(false)
+    }
+
+    pub(super) fn open_directory(dir: &Path) -> Result<(), String> {
+        Command::new("xdg-open")
+            .arg(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to open file manager (xdg-open): {e}"))?;
+        Ok(())
     }
 
     pub(super) fn install_app() -> Result<String, String> {
@@ -207,6 +344,13 @@ mod platform {
             }
         }
 
+        if let Ok(auto_dir) = autostart_dir() {
+            let auto_entry = auto_dir.join("resona.desktop");
+            if auto_entry.exists() {
+                let _ = fs::remove_file(&auto_entry);
+            }
+        }
+
         refresh_desktop_caches(&home);
 
         Ok("Resona uninstalled from Applications menu and ~/.local/bin.".to_owned())
@@ -230,17 +374,29 @@ mod platform {
 mod platform {
     use std::fs;
     use std::os::windows::process::CommandExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
-    use super::{is_path_inside_windows_dir, normalize_windows_path};
+    use super::{
+        DesktopIntegrationStatus, format_windows_run_value, is_path_inside_windows_dir,
+        normalize_windows_path,
+    };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
     fn install_dir() -> Result<PathBuf, String> {
         let local_app_data = std::env::var_os("LOCALAPPDATA")
             .ok_or_else(|| "LOCALAPPDATA environment variable is not set.".to_owned())?;
         Ok(PathBuf::from(local_app_data).join("Resona"))
+    }
+
+    pub(super) fn desktop_integration_status() -> DesktopIntegrationStatus {
+        if is_installed_as_app() {
+            DesktopIntegrationStatus::InstalledUser
+        } else {
+            DesktopIntegrationStatus::Portable
+        }
     }
 
     pub(super) fn is_installed_as_app() -> bool {
@@ -251,6 +407,76 @@ mod platform {
             return false;
         };
         is_path_inside_windows_dir(&exe, &dir)
+    }
+
+    pub(super) fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Could not locate current executable: {e}"))?;
+            let value = format_windows_run_value(&exe);
+            let output = Command::new("reg.exe")
+                .args([
+                    "add",
+                    RUN_REG_KEY,
+                    "/v",
+                    "Resona",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &value,
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Failed to invoke reg.exe: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                return Err(if stderr.is_empty() {
+                    "Windows Registry update failed.".to_owned()
+                } else {
+                    format!("Windows Registry update failed: {stderr}")
+                });
+            }
+            Ok(())
+        } else {
+            if !is_launch_at_login_enabled() {
+                return Ok(());
+            }
+            let output = Command::new("reg.exe")
+                .args(["delete", RUN_REG_KEY, "/v", "Resona", "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Failed to invoke reg.exe: {e}"))?;
+            if !output.status.success() && is_launch_at_login_enabled() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                return Err(if stderr.is_empty() {
+                    "Failed to remove startup registry entry.".to_owned()
+                } else {
+                    format!("Failed to remove startup registry entry: {stderr}")
+                });
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn is_launch_at_login_enabled() -> bool {
+        Command::new("reg.exe")
+            .args(["query", RUN_REG_KEY, "/v", "Resona"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    pub(super) fn open_directory(dir: &Path) -> Result<(), String> {
+        Command::new("explorer.exe")
+            .arg(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to launch Explorer: {e}"))?;
+        Ok(())
     }
 
     pub(super) fn install_app() -> Result<String, String> {
@@ -356,6 +582,7 @@ foreach ($p in $paths) {
     if ($p -and (Test-Path $p)) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
 }
 Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Resona' -Recurse -Force -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'Resona' -Force -ErrorAction SilentlyContinue
 "#;
 
         let _ = Command::new("powershell.exe")
@@ -411,6 +638,14 @@ Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Res
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod platform {
+    use std::path::Path;
+
+    use super::DesktopIntegrationStatus;
+
+    pub(super) fn desktop_integration_status() -> DesktopIntegrationStatus {
+        DesktopIntegrationStatus::Portable
+    }
+
     pub(super) fn is_installed_as_app() -> bool {
         false
     }
@@ -421,6 +656,30 @@ mod platform {
 
     pub(super) fn uninstall_app() -> Result<String, String> {
         Err("Native app uninstallation is only supported on Linux and Windows.".to_owned())
+    }
+
+    pub(super) fn set_launch_at_login(_enabled: bool) -> Result<(), String> {
+        Err("Launch at login is only supported on Linux and Windows.".to_owned())
+    }
+
+    pub(super) fn is_launch_at_login_enabled() -> bool {
+        false
+    }
+
+    pub(super) fn open_directory(dir: &Path) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(dir)
+                .spawn()
+                .map_err(|e| format!("Failed to open Finder: {e}"))?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = dir;
+            Err("Opening config folder is not supported on this platform.".to_owned())
+        }
     }
 }
 
@@ -440,6 +699,43 @@ mod tests {
 
         let spaced = format_desktop_entry(Path::new("/home/alice smith/.local/bin/resona"));
         assert!(spaced.contains("Exec=\"/home/alice smith/.local/bin/resona\"\n"));
+    }
+
+    #[test]
+    fn autostart_desktop_entry_creates_and_removes_cleanly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "resona_autostart_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let exec = Path::new("/home/alice/.local/bin/resona");
+
+        set_linux_autostart_in_dir(&tmp_dir, exec, true).expect("enable autostart");
+        let entry = tmp_dir.join("resona.desktop");
+        assert!(entry.is_file());
+        let text = std::fs::read_to_string(&entry).expect("read autostart entry");
+        assert!(text.contains("Name=Resona\n"));
+        assert!(text.contains("Exec=/home/alice/.local/bin/resona\n"));
+        assert!(text.contains("X-GNOME-Autostart-enabled=true\n"));
+
+        set_linux_autostart_in_dir(&tmp_dir, exec, false).expect("disable autostart");
+        assert!(!entry.exists());
+
+        // Disabling again when already absent succeeds cleanly (idempotent)
+        set_linux_autostart_in_dir(&tmp_dir, exec, false).expect("disable autostart idempotent");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn windows_run_value_strips_unc_prefix_and_quotes_path() {
+        assert_eq!(
+            format_windows_run_value(Path::new(r"\\?\C:\Users\Alice\AppData\Local\Resona\resona.exe")),
+            r#""C:\Users\Alice\AppData\Local\Resona\resona.exe""#
+        );
+        assert_eq!(
+            format_windows_run_value(Path::new(r"C:\Program Files\Resona\resona.exe")),
+            r#""C:\Program Files\Resona\resona.exe""#
+        );
     }
 
     #[test]

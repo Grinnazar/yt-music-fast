@@ -3,7 +3,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 use tracing::{debug, warn};
 use url::Url;
-use ytm_core::{AudioStreamInfo, LikeStatus, NextQueue, Track, YtmError};
+use ytm_core::{AudioQuality, AudioStreamInfo, LikeStatus, NextQueue, Track, YtmError};
 
 use crate::auth::{YTM_ORIGIN, YT_ORIGIN};
 use crate::browse::{
@@ -208,11 +208,19 @@ pub async fn resolve_audio_stream(
     video_id: &str,
     force_refresh: bool,
 ) -> Result<AudioStreamInfo, YtmError> {
+    let quality = client.audio_quality();
+    let cache_key = format!("{video_id}:{}", quality.to_u8());
+
     if !force_refresh {
         let cache = client.stream_cache.read().await;
-        if let Some(entry) = cache.get(video_id) {
+        if let Some(entry) = cache.get(&cache_key) {
             if Instant::now() < entry.expires_at {
-                debug!(video_id, client = %entry.info.client_name, "stream cache hit");
+                debug!(
+                    video_id,
+                    ?quality,
+                    client = %entry.info.client_name,
+                    "stream cache hit"
+                );
                 return Ok(entry.info.clone());
             }
         }
@@ -238,11 +246,12 @@ pub async fn resolve_audio_stream(
                 cfg,
                 Some(sess),
                 force_refresh,
+                quality,
             )
             .await
             {
                 Ok(info) => {
-                    cache_stream(client, video_id, &info).await;
+                    cache_stream(client, &cache_key, &info).await;
                     return Ok(info);
                 }
                 Err(err) => {
@@ -279,7 +288,15 @@ pub async fn resolve_audio_stream(
             }
         };
 
-        match try_player_client(client, video_id, &client.clients.visionos, vd.as_deref()).await {
+        match try_player_client(
+            client,
+            video_id,
+            &client.clients.visionos,
+            vd.as_deref(),
+            quality,
+        )
+        .await
+        {
             Ok(info) => {
                 let needs_probe = match vd.as_deref() {
                     Some(v) => !client.is_visitor_data_verified(v).await,
@@ -291,7 +308,7 @@ pub async fn resolve_audio_stream(
                             if let Some(ref v) = vd {
                                 client.mark_visitor_data_verified(v).await;
                             }
-                            cache_stream(client, video_id, &info).await;
+                            cache_stream(client, &cache_key, &info).await;
                             return Ok(info);
                         }
                         Ok(false) => {
@@ -309,12 +326,12 @@ pub async fn resolve_audio_stream(
                         Err(err) => {
                             // Transient network error on probe; still return resolved URL rather than failing.
                             debug!(video_id, error = %err, "mid-range probe skipped due to network error");
-                            cache_stream(client, video_id, &info).await;
+                            cache_stream(client, &cache_key, &info).await;
                             return Ok(info);
                         }
                     }
                 } else {
-                    cache_stream(client, video_id, &info).await;
+                    cache_stream(client, &cache_key, &info).await;
                     return Ok(info);
                 }
             }
@@ -345,11 +362,12 @@ pub async fn resolve_audio_stream(
         video_id,
         &client.clients.ios,
         vd_current.as_deref(),
+        quality,
     )
     .await
     {
         Ok(info) => {
-            cache_stream(client, video_id, &info).await;
+            cache_stream(client, &cache_key, &info).await;
             return Ok(info);
         }
         Err(err) => {
@@ -368,11 +386,12 @@ pub async fn resolve_audio_stream(
         video_id,
         &client.clients.android_vr,
         vd_current.as_deref(),
+        quality,
     )
     .await
     {
         Ok(info) => {
-            cache_stream(client, video_id, &info).await;
+            cache_stream(client, &cache_key, &info).await;
             return Ok(info);
         }
         Err(err) => {
@@ -395,11 +414,12 @@ pub async fn resolve_audio_stream(
             &client.clients.web_remix,
             None,
             force_refresh,
+            quality,
         )
         .await
         {
             Ok(info) => {
-                cache_stream(client, video_id, &info).await;
+                cache_stream(client, &cache_key, &info).await;
                 return Ok(info);
             }
             Err(err) => {
@@ -445,6 +465,7 @@ fn is_login_required_msg(msg: &str) -> bool {
         || msg.contains("authentication required")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_web_player_client(
     client: &InnerClient,
     video_id: &str,
@@ -453,6 +474,7 @@ async fn try_web_player_client(
     cfg: &WebRemixClientConfig,
     session: Option<&ytm_core::SessionData>,
     force_refresh: bool,
+    quality: AudioQuality,
 ) -> Result<AudioStreamInfo, YtmError> {
     let mut cipher_refreshed = force_refresh;
     for attempt in 0..2u8 {
@@ -483,8 +505,13 @@ async fn try_web_player_client(
             )
             .await?;
 
-        let candidate =
-            select_best_audio_candidate(&val, &cfg.client_name, &cfg.user_agent, true)?;
+        let candidate = select_best_audio_candidate(
+            &val,
+            &cfg.client_name,
+            &cfg.user_agent,
+            true,
+            quality,
+        )?;
 
         let final_url = if !candidate.cipher.s.is_empty() || url_has_n_param(&candidate.cipher.url) {
             cipher::decipher_stream_url(&player_cipher, candidate.cipher).await?
@@ -580,6 +607,7 @@ async fn try_player_client(
     video_id: &str,
     profile: &PlayerClientProfile,
     visitor_data: Option<&str>,
+    quality: AudioQuality,
 ) -> Result<AudioStreamInfo, YtmError> {
     let mut body = Map::new();
     body.insert("videoId".into(), json!(video_id));
@@ -591,7 +619,7 @@ async fn try_player_client(
         .native_client_post(YT_API_BASE, "player", profile, visitor_data, body)
         .await?;
 
-    select_best_audio_stream(&val, profile)
+    select_best_audio_stream_with_quality(&val, profile, quality)
 }
 
 struct AudioStreamCandidate {
@@ -605,14 +633,27 @@ struct AudioStreamCandidate {
     index_range: Option<(u64, u64)>,
 }
 
-/// Selects the best direct unciphered AAC MP4 stream (`itag 141 -> 140 -> 139`, then pure-Rust fallback)
-/// from an InnerTube `/player` JSON payload.
+/// Selects the best direct unciphered AAC MP4 stream using default [`AudioQuality::Auto`].
 pub fn select_best_audio_stream(
     val: &Value,
     profile: &PlayerClientProfile,
 ) -> Result<AudioStreamInfo, YtmError> {
-    let candidate =
-        select_best_audio_candidate(val, &profile.client_name, &profile.user_agent, false)?;
+    select_best_audio_stream_with_quality(val, profile, AudioQuality::Auto)
+}
+
+/// Selects the best direct unciphered compatible audio stream honoring `quality`.
+pub fn select_best_audio_stream_with_quality(
+    val: &Value,
+    profile: &PlayerClientProfile,
+    quality: AudioQuality,
+) -> Result<AudioStreamInfo, YtmError> {
+    let candidate = select_best_audio_candidate(
+        val,
+        &profile.client_name,
+        &profile.user_agent,
+        false,
+        quality,
+    )?;
     Ok(AudioStreamInfo {
         url: candidate.cipher.url,
         user_agent: profile.user_agent.clone(),
@@ -627,11 +668,45 @@ pub fn select_best_audio_stream(
     })
 }
 
+fn is_symphonia_compatible(fmt: &Value) -> bool {
+    let Some(mime) = fmt.get("mimeType").and_then(Value::as_str) else {
+        return false;
+    };
+    let lower = mime.to_ascii_lowercase();
+    lower.starts_with("audio/")
+        && !lower.contains("opus")
+        && !lower.contains("ac-3")
+        && !lower.contains("ec-3")
+        && !lower.contains("ac3")
+        && !lower.contains("ec3")
+        && !lower.contains("flac")
+}
+
+fn is_compatible_mp4_audio(fmt: &Value) -> bool {
+    is_symphonia_compatible(fmt)
+        && fmt
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.to_ascii_lowercase().contains("audio/mp4"))
+}
+
+fn bitrate_of(fmt: &Value) -> u64 {
+    fmt.get("bitrate").and_then(parse_u64_field).unwrap_or(0)
+}
+
+fn find_by_itag<'a>(eligible: &[&'a Value], target_itag: u32) -> Option<&'a Value> {
+    eligible
+        .iter()
+        .copied()
+        .find(|f| f.get("itag").and_then(Value::as_u64) == Some(u64::from(target_itag)))
+}
+
 fn select_best_audio_candidate(
     val: &Value,
     _client_name: &str,
     _user_agent: &str,
     allow_ciphered: bool,
+    quality: AudioQuality,
 ) -> Result<AudioStreamCandidate, YtmError> {
     let status = val
         .pointer("/playabilityStatus/status")
@@ -695,44 +770,89 @@ fn select_best_audio_candidate(
         return Err(YtmError::StreamUnavailable(msg.into()));
     }
 
-    // Preferred priority: itag 141 (256k AAC) -> 140 (128k AAC) -> 139 (48k HE-AAC).
-    let chosen = [141u32, 140u32, 139u32]
-        .into_iter()
-        .find_map(|target_itag| {
+    let chosen = match quality {
+        AudioQuality::High => {
+            // Maximize fidelity: highest-bitrate compatible MP4/AAC (>= 192 kbps),
+            // then standard AAC priority 141 -> 140 -> 139, then highest compatible audio.
             eligible_audio
                 .iter()
                 .copied()
-                .find(|f| f.get("itag").and_then(Value::as_u64) == Some(u64::from(target_itag)))
-        })
-        // Secondary fallback: highest-bitrate audio/mp4 format.
-        .or_else(|| {
-            eligible_audio
-                .iter()
-                .copied()
-                .filter(|f| {
-                    f.get("mimeType")
-                        .and_then(Value::as_str)
-                        .map(|m| m.contains("audio/mp4"))
-                        .unwrap_or(false)
+                .filter(|f| is_compatible_mp4_audio(f) && bitrate_of(f) >= 192_000)
+                .max_by_key(|f| bitrate_of(f))
+                .or_else(|| {
+                    [141u32, 140u32, 139u32]
+                        .into_iter()
+                        .find_map(|itag| find_by_itag(&eligible_audio, itag))
                 })
-                .max_by_key(|f| f.get("bitrate").and_then(Value::as_u64).unwrap_or(0))
-        })
-        // Tertiary fallback: highest-bitrate non-opus audio format (symphonia has no libopus).
-        .or_else(|| {
-            eligible_audio
-                .iter()
-                .copied()
-                .filter(|f| {
-                    f.get("mimeType")
-                        .and_then(Value::as_str)
-                        .map(|m| !m.to_ascii_lowercase().contains("opus"))
-                        .unwrap_or(false)
+                .or_else(|| {
+                    eligible_audio
+                        .iter()
+                        .copied()
+                        .filter(|f| is_compatible_mp4_audio(f))
+                        .max_by_key(|f| bitrate_of(f))
                 })
-                .max_by_key(|f| f.get("bitrate").and_then(Value::as_u64).unwrap_or(0))
-        })
-        .ok_or_else(|| {
-            YtmError::StreamUnavailable("no compatible pure-Rust audio format (MP4/AAC) found".into())
-        })?;
+                .or_else(|| {
+                    eligible_audio
+                        .iter()
+                        .copied()
+                        .filter(|f| is_symphonia_compatible(f))
+                        .max_by_key(|f| bitrate_of(f))
+                })
+        }
+        AudioQuality::Auto => {
+            // Balanced studio default: itag 141 (256k AAC) -> 140 (128k AAC) -> 139 (48k HE-AAC).
+            [141u32, 140u32, 139u32]
+                .into_iter()
+                .find_map(|itag| find_by_itag(&eligible_audio, itag))
+                .or_else(|| {
+                    eligible_audio
+                        .iter()
+                        .copied()
+                        .filter(|f| is_compatible_mp4_audio(f))
+                        .max_by_key(|f| bitrate_of(f))
+                })
+                .or_else(|| {
+                    eligible_audio
+                        .iter()
+                        .copied()
+                        .filter(|f| is_symphonia_compatible(f))
+                        .max_by_key(|f| bitrate_of(f))
+                })
+        }
+        AudioQuality::Normal => {
+            // Bandwidth-saving ~128 kbps: prefer itag 140 (128k AAC), then compatible MP4
+            // in the ~96-160 kbps band, then itag 139 (48k HE-AAC), then lowest-bitrate fallback.
+            find_by_itag(&eligible_audio, 140)
+                .or_else(|| {
+                    eligible_audio
+                        .iter()
+                        .copied()
+                        .filter(|f| {
+                            is_compatible_mp4_audio(f)
+                                && (96_000..=160_000).contains(&bitrate_of(f))
+                        })
+                        .max_by_key(|f| bitrate_of(f))
+                })
+                .or_else(|| find_by_itag(&eligible_audio, 139))
+                .or_else(|| {
+                    eligible_audio
+                        .iter()
+                        .copied()
+                        .filter(|f| is_compatible_mp4_audio(f))
+                        .min_by_key(|f| bitrate_of(f))
+                })
+                .or_else(|| {
+                    eligible_audio
+                        .iter()
+                        .copied()
+                        .filter(|f| is_symphonia_compatible(f))
+                        .min_by_key(|f| bitrate_of(f))
+                })
+        }
+    }
+    .ok_or_else(|| {
+        YtmError::StreamUnavailable("no compatible pure-Rust audio format (MP4/AAC) found".into())
+    })?;
 
     let cipher = if let Some(direct_url) = chosen
         .get("url")
@@ -871,18 +991,124 @@ mod tests {
             }
         });
 
-        let direct_only =
-            select_best_audio_candidate(&payload, "VISIONOS", "ua", false).expect("direct 140");
+        let direct_only = select_best_audio_candidate(
+            &payload,
+            "VISIONOS",
+            "ua",
+            false,
+            AudioQuality::Auto,
+        )
+        .expect("direct 140");
         assert_eq!(direct_only.itag, 140);
         assert!(direct_only.cipher.s.is_empty());
 
-        let with_cipher =
-            select_best_audio_candidate(&payload, "WEB_REMIX", "ua", true).expect("ciphered 141");
+        let with_cipher = select_best_audio_candidate(
+            &payload,
+            "WEB_REMIX",
+            "ua",
+            true,
+            AudioQuality::Auto,
+        )
+        .expect("ciphered 141");
         assert_eq!(with_cipher.itag, 141);
         assert_eq!(with_cipher.cipher.s, "CIPHER141");
         assert_eq!(with_cipher.cipher.sp, "sig");
         assert_eq!(with_cipher.content_length, Some(9_876_543));
         assert!(url_has_n_param(&with_cipher.cipher.url));
+    }
+
+    #[test]
+    fn audio_quality_preferences_select_expected_streams() {
+        let payload = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "url": "https://rr1.googlevideo.com/opus160",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 160000
+                    },
+                    {
+                        "itag": 328,
+                        "url": "https://rr1.googlevideo.com/ec3",
+                        "mimeType": "audio/mp4; codecs=\"ec-3\"",
+                        "bitrate": 384000
+                    },
+                    {
+                        "itag": 139,
+                        "url": "https://rr1.googlevideo.com/aac48",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"",
+                        "bitrate": 48800
+                    },
+                    {
+                        "itag": 140,
+                        "url": "https://rr1.googlevideo.com/aac128",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 130000
+                    },
+                    {
+                        "itag": 141,
+                        "url": "https://rr1.googlevideo.com/aac256",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 256000
+                    },
+                    {
+                        "itag": 999,
+                        "url": "https://rr1.googlevideo.com/aac320",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 320000
+                    }
+                ]
+            }
+        });
+
+        let profile = PlayerClientProfile::visionos();
+        // High prefers highest compatible bitrate (320k mp4a, skipping ec-3 and opus)
+        let high = select_best_audio_stream_with_quality(&payload, &profile, AudioQuality::High)
+            .expect("high quality");
+        assert_eq!(high.itag, 999);
+        assert_eq!(high.bitrate, Some(320_000));
+
+        // Auto prefers standard balanced default itag 141 (256k AAC)
+        let auto = select_best_audio_stream_with_quality(&payload, &profile, AudioQuality::Auto)
+            .expect("auto quality");
+        assert_eq!(auto.itag, 141);
+
+        // Normal prefers bandwidth-saving ~128k AAC (itag 140), avoiding 256k/320k
+        let normal =
+            select_best_audio_stream_with_quality(&payload, &profile, AudioQuality::Normal)
+                .expect("normal quality");
+        assert_eq!(normal.itag, 140);
+
+        // When only 141 and 139 exist, Normal picks 139 instead of 256k 141
+        let sparse = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 141,
+                        "url": "https://rr1.googlevideo.com/aac256",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 256000
+                    },
+                    {
+                        "itag": 139,
+                        "url": "https://rr1.googlevideo.com/aac48",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"",
+                        "bitrate": 48800
+                    }
+                ]
+            }
+        });
+        let sparse_normal =
+            select_best_audio_stream_with_quality(&sparse, &profile, AudioQuality::Normal)
+                .expect("sparse normal");
+        assert_eq!(sparse_normal.itag, 139);
+        let sparse_high =
+            select_best_audio_stream_with_quality(&sparse, &profile, AudioQuality::High)
+                .expect("sparse high");
+        assert_eq!(sparse_high.itag, 141);
     }
 
     #[test]

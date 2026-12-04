@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           resona
-Version:        0.2.1
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Native YouTube Music Studio
 License:        MIT
@@ -42,6 +42,11 @@ install -Dm0644 %{SOURCE4} %{buildroot}%{_datadir}/icons/hicolor/64x64/apps/reso
 %{_datadir}/icons/hicolor/64x64/apps/resona.png
 
 %changelog
+* Fri Dec 04 2026 Grinnazar <grinnazar@users.noreply.github.com> - 0.3.0-1
+- Add Obsidian Studio Settings menu (Ctrl+,) with theme presets, audio quality selector, launch-at-login, autoplay radio, remembered volume, cache tools, and desktop integration controls
+- Add cross-platform system tray & minimize-to-tray background playback (Linux StatusNotifierItem via ksni; Windows native tray-icon) with live media menu and Ctrl+Q explicit exit
+- Add focus-gated playing equalizer and tasteful QoL micro-animations that pause to zero continuous repaints when unfocused, hidden, paused, or disabled
+
 * Thu Dec 03 2026 Grinnazar <grinnazar@users.noreply.github.com> - 0.2.1-1
 - Fix LOGIN_REQUIRED playback failures by resolving authenticated WEB_REMIX/TVHTML5/WEB_CREATOR streams with pure-Rust base.js cipher execution
 - Wrap long error toasts cleanly and invalidate stream caches on sign-in/sign-out

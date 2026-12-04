@@ -4,6 +4,7 @@ use egui::{
 };
 use ytm_core::PlaybackStatus;
 
+use crate::anim;
 use crate::app::{UiAction, YtMusicApp};
 use crate::icons::{self, Icon};
 use crate::theme;
@@ -109,32 +110,38 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
 
                         if ui.is_rect_visible(rect) {
                             let hovered = ui.rect_contains_pointer(rect);
-                            let hover_t = ui
-                                .ctx()
-                                .animate_bool_with_time(resp.id.with("q_h"), hovered, 0.12);
+                            let hover_t = anim::hover_t(ui.ctx(), resp.id.with("q_h"), hovered);
+                            let active_t = anim::active_t(ui.ctx(), resp.id.with("q_a"), is_active);
 
-                            if is_active {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    CornerRadius::same(8),
-                                    palette.primary_alpha((26.0 + hover_t * 14.0).round() as u8),
-                                );
-                                let bar = Rect::from_min_size(
-                                    pos2(rect.min.x, rect.min.y + 10.0),
-                                    vec2(3.0, row_h - 20.0),
-                                );
-                                ui.painter().rect_filled(
-                                    bar,
-                                    CornerRadius::same(2),
-                                    palette.primary,
-                                );
-                            } else if hover_t > 0.01 {
+                            if hover_t > 0.01 && active_t < 0.99 {
                                 ui.painter().rect_filled(
                                     rect,
                                     CornerRadius::same(8),
                                     theme::with_alpha(
                                         palette.bg_surface,
-                                        (hover_t * 230.0).round() as u8,
+                                        (hover_t * (1.0 - active_t) * 230.0).round() as u8,
+                                    ),
+                                );
+                            }
+                            if active_t > 0.01 {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(8),
+                                    palette.primary_alpha(
+                                        ((26.0 + hover_t * 14.0) * active_t).round() as u8,
+                                    ),
+                                );
+                                let bar_h = (row_h - 20.0) * active_t;
+                                let bar = Rect::from_center_size(
+                                    pos2(rect.min.x + 1.5, rect.center().y),
+                                    vec2(3.0, bar_h.max(2.0)),
+                                );
+                                ui.painter().rect_filled(
+                                    bar,
+                                    CornerRadius::same(2),
+                                    theme::with_alpha(
+                                        palette.primary,
+                                        (active_t * 255.0).round() as u8,
                                     ),
                                 );
                             }
@@ -151,22 +158,24 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                                 &track.video_id,
                             );
 
-                            // Animated equalizer overlay on active queue track artwork
-                            if is_active {
+                            // Focus-gated equalizer overlay on active queue track artwork
+                            if active_t > 0.02 {
                                 ui.painter().rect_filled(
                                     art_rect,
                                     CornerRadius::same(6),
-                                    Color32::from_black_alpha(135),
+                                    Color32::from_black_alpha((active_t * 135.0).round() as u8),
                                 );
                                 let eq_rect =
                                     Rect::from_center_size(art_rect.center(), vec2(15.0, 15.0));
-                                let time = ui.input(|i| i.time);
-                                icons::paint_equalizer_bars(
-                                    ui.painter(),
+                                anim::paint_playing_eq(
+                                    ui,
                                     eq_rect,
-                                    palette.primary_hover,
+                                    theme::with_alpha(
+                                        palette.primary_hover,
+                                        (active_t * 255.0).round() as u8,
+                                    ),
                                     is_playing_global,
-                                    time,
+                                    ("queue_eq", idx, &track.video_id),
                                 );
                             }
 

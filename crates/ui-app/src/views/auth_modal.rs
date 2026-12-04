@@ -3,6 +3,7 @@ use egui::{
     ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, vec2,
 };
 
+use crate::anim;
 use crate::app::{UiAction, YtMusicApp};
 use crate::icons::{self, Icon};
 use crate::theme::{self, AlbumPalette};
@@ -179,18 +180,22 @@ fn render_one_click_browser_card(
             let primary_label = format!("Continue in {}", primary.name);
             let btn_rect = ui.allocate_exact_size(vec2(inner_w, 42.0), Sense::click());
             let resp = btn_rect.1.on_hover_cursor(CursorIcon::PointingHand);
-            let hover_t = ui.ctx().animate_bool_with_time(
-                resp.id.with("auth_primary_btn"),
-                resp.hovered(),
-                0.12,
+            let hover_t =
+                anim::hover_t(ui.ctx(), resp.id.with("auth_primary_btn"), resp.hovered());
+            let press_scale = anim::press_scale(
+                ui.ctx(),
+                resp.id.with("auth_primary_p"),
+                resp.is_pointer_button_down_on(),
             );
             let fill = if resp.is_pointer_button_down_on() {
                 palette.primary
             } else {
                 palette.primary.lerp_to_gamma(palette.primary_hover, hover_t)
             };
+            let draw_rect =
+                egui::Rect::from_center_size(btn_rect.0.center(), btn_rect.0.size() * press_scale);
             ui.painter()
-                .rect_filled(btn_rect.0, CornerRadius::same(21), fill);
+                .rect_filled(draw_rect, CornerRadius::same(21), fill);
 
             // Center icon + bold text
             let galley = ui.painter().layout_no_wrap(

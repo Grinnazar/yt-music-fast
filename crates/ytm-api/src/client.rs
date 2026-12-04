@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tracing::{debug, warn};
-use ytm_core::{AudioStreamInfo, SessionData, YtmError};
+use ytm_core::{AudioQuality, AudioStreamInfo, SessionData, YtmError};
 
 use crate::auth::{self, YTM_ORIGIN};
 use crate::cipher::{self, PlayerCipher, PLAYER_CIPHER_MIN_REFRESH_AGE, PLAYER_CIPHER_TTL};
@@ -241,6 +242,7 @@ pub struct CachedStream {
 pub struct InnerClient {
     pub http: reqwest::Client,
     pub clients: ClientsConfig,
+    pub audio_quality: AtomicU8,
     pub session: RwLock<Option<SessionData>>,
     pub visitor_data: RwLock<Option<CachedVisitorData>>,
     pub stream_cache: RwLock<HashMap<String, CachedStream>>,
@@ -264,6 +266,7 @@ impl InnerClient {
         Ok(Arc::new(Self {
             http,
             clients,
+            audio_quality: AtomicU8::new(AudioQuality::Auto.to_u8()),
             session: RwLock::new(None),
             visitor_data: RwLock::new(None),
             stream_cache: RwLock::new(HashMap::new()),
@@ -271,6 +274,16 @@ impl InnerClient {
             player_cipher_fetch_lock: AsyncMutex::new(()),
             verified_web_clients: RwLock::new(HashSet::new()),
         }))
+    }
+
+    /// Returns the currently configured streaming audio quality preference.
+    pub fn audio_quality(&self) -> AudioQuality {
+        AudioQuality::from_u8(self.audio_quality.load(Ordering::Relaxed))
+    }
+
+    /// Updates the streaming audio quality preference used by future stream resolutions.
+    pub fn set_audio_quality(&self, quality: AudioQuality) {
+        self.audio_quality.store(quality.to_u8(), Ordering::Relaxed);
     }
 
     /// Clears cached stream URLs and web-client verification flags when the active session changes.
