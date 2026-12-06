@@ -28,6 +28,7 @@ pub const KEYBOARD_SHORTCUTS: &[(&str, &str)] = &[
     ("Toggle Up Next Queue", "Q"),
     ("Navigate Back / Forward", "Alt+Left / Right"),
     ("Open Settings", "Ctrl+,"),
+    ("Zoom UI in / out / reset", "Ctrl++ / Ctrl+- / Ctrl+0"),
     ("Quit Resona", "Ctrl+Q"),
 ];
 
@@ -50,12 +51,14 @@ pub fn render(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction>) {
                         .color(theme::TEXT_PRIMARY),
                 );
 
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Preferences & studio configuration")
-                        .size(13.0)
-                        .color(theme::TEXT_MUTED),
-                );
+                if ui.available_width() >= 310.0 {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Preferences & studio configuration")
+                            .size(13.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     compact_badge(
@@ -115,9 +118,10 @@ fn render_appearance_card(
         ui,
         palette,
         "Appearance",
-        "Color theme presets and interface motion",
+        "Color theme presets, interface scaling, and motion",
         |ui| {
             // Theme preset header + active caption
+            let header_w = ui.available_width();
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Theme preset")
@@ -125,17 +129,26 @@ fn render_appearance_card(
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(active_theme_desc)
-                            .size(11.8)
-                            .color(theme::TEXT_MUTED),
-                    );
-                });
+                if header_w >= 460.0 {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(active_theme_desc)
+                                    .size(11.8)
+                                    .color(theme::TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
+                    });
+                }
             });
             ui.add_space(8.0);
 
             render_theme_preset_grid(ui, palette, app.settings.theme_style, actions);
+
+            row_divider(ui, palette);
+
+            render_ui_scale_row(ui, palette, app.settings.sanitized_ui_scale(), actions);
 
             row_divider(ui, palette);
 
@@ -153,6 +166,206 @@ fn render_appearance_card(
             );
         },
     );
+}
+
+fn render_ui_scale_row(
+    ui: &mut Ui,
+    palette: &AlbumPalette,
+    current_scale: f32,
+    actions: &mut Vec<UiAction>,
+) {
+    let is_default = (current_scale - theme::UI_SCALE_DEFAULT).abs() < 0.005;
+    let pct_label = theme::format_ui_scale_percent(current_scale);
+    let avail_w = ui.available_width();
+    let control_w = ui_scale_control_width();
+    let side_by_side = avail_w >= control_w + 260.0;
+
+    let render_header_and_desc = |ui: &mut Ui, width: f32, actions: &mut Vec<UiAction>| {
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 7.0;
+            ui.label(
+                RichText::new("UI scale")
+                    .size(13.5)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            compact_badge(ui, palette, &pct_label, !is_default);
+            if !is_default && reset_scale_pill(ui, palette).clicked() {
+                actions.push(UiAction::SetUiScale(theme::UI_SCALE_DEFAULT));
+            }
+        });
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Optional interface zoom for larger or more compact layouts (Ctrl++ / Ctrl+- / Ctrl+0)",
+                )
+                .size(12.0)
+                .color(theme::TEXT_SECONDARY),
+            )
+            .wrap(),
+        );
+    };
+
+    if side_by_side {
+        let text_w = (avail_w - control_w - 16.0).max(180.0);
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(text_w, 0.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    render_header_and_desc(ui, text_w, actions);
+                },
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(next_scale) = ui_scale_segmented_control(ui, palette, current_scale) {
+                    actions.push(UiAction::SetUiScale(next_scale));
+                }
+            });
+        });
+    } else {
+        ui.vertical(|ui| {
+            render_header_and_desc(ui, avail_w, actions);
+            ui.add_space(8.0);
+            if let Some(next_scale) = ui_scale_segmented_control(ui, palette, current_scale) {
+                actions.push(UiAction::SetUiScale(next_scale));
+            }
+        });
+    }
+}
+
+fn ui_scale_control_width() -> f32 {
+    let seg_w = 48.0;
+    let pad = 3.0;
+    let gap = 3.0;
+    let count = theme::UI_SCALE_PRESETS.len() as f32;
+    pad * 2.0 + seg_w * count + gap * (count - 1.0)
+}
+
+/// Compact clickable `Reset` cue displayed next to the UI scale badge when != `100%`.
+fn reset_scale_pill(ui: &mut Ui, palette: &AlbumPalette) -> Response {
+    let label = "Reset";
+    let font_id = FontId::proportional(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_id, theme::TEXT_SECONDARY);
+    let size = vec2((galley.size().x + 16.0).max(46.0), 21.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Reset UI scale to 100% (Ctrl+0)");
+
+    if ui.is_rect_visible(rect) {
+        let hover_t = anim::hover_t(ui.ctx(), resp.id.with("reset_scale_h"), resp.hovered());
+        let fill = theme::blend_rgb(palette.bg_sidebar, palette.bg_hover, hover_t);
+        let border = theme::blend_rgb(palette.border_subtle, palette.primary, hover_t);
+        let fg = theme::lerp_rgba(theme::TEXT_SECONDARY, theme::TEXT_PRIMARY, hover_t);
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(10),
+            fill,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        let text_pos = pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter()
+            .galley_with_override_text_color(text_pos, galley, fg);
+    }
+
+    resp
+}
+
+/// Obsidian segmented preset selector for `ui_scale` (`90%`..`150%`, click-to-apply).
+fn ui_scale_segmented_control(
+    ui: &mut Ui,
+    palette: &AlbumPalette,
+    current: f32,
+) -> Option<f32> {
+    let mut selected_next = None;
+    let seg_w = 48.0;
+    let seg_h = 26.0;
+    let pad = 3.0;
+    let gap = 3.0;
+    let total_w = ui_scale_control_width();
+    let total_h = pad * 2.0 + seg_h;
+
+    let (rail_rect, _) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::hover());
+    if ui.is_rect_visible(rail_rect) {
+        ui.painter().rect(
+            rail_rect,
+            CornerRadius::same(9),
+            palette.bg_canvas,
+            Stroke::new(1.0_f32, palette.border_subtle),
+            StrokeKind::Inside,
+        );
+    }
+
+    for (idx, &preset) in theme::UI_SCALE_PRESETS.iter().enumerate() {
+        let x = rail_rect.min.x + pad + idx as f32 * (seg_w + gap);
+        let seg_rect = Rect::from_min_size(pos2(x, rail_rect.min.y + pad), vec2(seg_w, seg_h));
+        let pct_label = theme::format_ui_scale_percent(preset);
+        let is_default_preset = (preset - theme::UI_SCALE_DEFAULT).abs() < 0.005;
+        let tip = if is_default_preset {
+            "Set UI scale to 100% (Default)".to_owned()
+        } else {
+            format!("Set UI scale to {pct_label}")
+        };
+        let resp = ui
+            .interact(seg_rect, ui.id().with(("ui_scale_seg", idx)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tip);
+
+        let active = (current - preset).abs() < 0.005;
+        if ui.is_rect_visible(seg_rect) {
+            let hover_t = anim::hover_t(ui.ctx(), resp.id.with("sseg_h"), resp.hovered());
+            let active_t = anim::active_t(ui.ctx(), resp.id.with("sseg_a"), active);
+
+            if hover_t > 0.01 && active_t < 0.99 {
+                ui.painter().rect_filled(
+                    seg_rect,
+                    CornerRadius::same(7),
+                    theme::with_alpha(
+                        palette.bg_hover,
+                        (hover_t * (1.0 - active_t) * 255.0).round() as u8,
+                    ),
+                );
+            }
+            if active_t > 0.01 {
+                ui.painter().rect(
+                    seg_rect,
+                    CornerRadius::same(7),
+                    theme::with_alpha(palette.primary_soft, (active_t * 255.0).round() as u8),
+                    Stroke::new(
+                        1.0_f32,
+                        theme::with_alpha(palette.primary, (active_t * 255.0).round() as u8),
+                    ),
+                    StrokeKind::Inside,
+                );
+            }
+            let fg = theme::lerp_rgba(
+                theme::TEXT_SECONDARY,
+                theme::TEXT_PRIMARY,
+                active_t.max(hover_t),
+            );
+            ui.painter().text(
+                seg_rect.center(),
+                Align2::CENTER_CENTER,
+                &pct_label,
+                FontId::proportional(11.8),
+                fg,
+            );
+        }
+
+        if resp.clicked() && !active {
+            selected_next = Some(preset);
+        }
+    }
+
+    selected_next
 }
 
 fn render_theme_preset_grid(
@@ -244,23 +457,43 @@ fn render_theme_preset_grid(
                         );
                     }
 
-                    // Bottom preset label clipped safely inside tile
+                    // Bottom preset label fitted cleanly inside tile at all zoom scales
                     let label_clip = Rect::from_min_max(
-                        pos2(rect.min.x + 10.0, rect.min.y + 30.0),
+                        pos2(rect.min.x + 9.0, rect.min.y + 30.0),
                         pos2(rect.max.x - 8.0, rect.max.y - 4.0),
                     );
+                    let fg = theme::lerp_rgba(
+                        theme::TEXT_SECONDARY,
+                        theme::TEXT_PRIMARY,
+                        active_t.max(hover_t),
+                    );
+                    let full_galley = ui.painter().layout_no_wrap(
+                        style.display_name().to_owned(),
+                        FontId::proportional(11.5),
+                        fg,
+                    );
+                    let (label_text, label_font) = if full_galley.size().x <= label_clip.width() {
+                        (style.display_name(), FontId::proportional(11.5))
+                    } else {
+                        let compact_galley = ui.painter().layout_no_wrap(
+                            style.display_name().to_owned(),
+                            FontId::proportional(10.6),
+                            fg,
+                        );
+                        if compact_galley.size().x <= label_clip.width() {
+                            (style.display_name(), FontId::proportional(10.6))
+                        } else {
+                            (style.short_label(), FontId::proportional(11.5))
+                        }
+                    };
                     ui.painter()
                         .with_clip_rect(label_clip.intersect(ui.clip_rect()))
                         .text(
-                            pos2(rect.min.x + 10.0, rect.max.y - 14.0),
+                            pos2(rect.min.x + 9.0, rect.max.y - 14.0),
                             Align2::LEFT_CENTER,
-                            style.display_name(),
-                            FontId::proportional(11.6),
-                            theme::lerp_rgba(
-                                theme::TEXT_SECONDARY,
-                                theme::TEXT_PRIMARY,
-                                active_t.max(hover_t),
-                            ),
+                            label_text,
+                            label_font,
+                            fg,
                         );
                 }
 
@@ -717,7 +950,7 @@ fn render_shortcuts_card(ui: &mut Ui, palette: &AlbumPalette) {
             let left_col = &KEYBOARD_SHORTCUTS[..half];
             let right_col = &KEYBOARD_SHORTCUTS[half..];
             let avail_w = ui.available_width();
-            let use_two_cols = avail_w >= 540.0;
+            let use_two_cols = avail_w >= 720.0;
 
             if use_two_cols {
                 let gutter = 24.0;
@@ -759,19 +992,29 @@ fn render_shortcut_row(ui: &mut Ui, palette: &AlbumPalette, action_label: &str, 
         .inner_margin(Margin::symmetric(11, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let font_id = FontId::monospace(11.0);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(keys.to_owned(), font_id, theme::TEXT_PRIMARY);
+            let key_size = vec2((galley.size().x + 14.0).max(28.0), 20.0);
+            let label_max_w = (ui.available_width() - key_size.x - 10.0).max(80.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(action_label)
-                        .size(12.5)
-                        .color(theme::TEXT_SECONDARY),
+                ui.allocate_ui_with_layout(
+                    vec2(label_max_w, key_size.y),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(action_label)
+                                    .size(12.5)
+                                    .color(theme::TEXT_SECONDARY),
+                            )
+                            .truncate(),
+                        );
+                    },
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let font_id = FontId::monospace(11.0);
-                    let galley = ui
-                        .painter()
-                        .layout_no_wrap(keys.to_owned(), font_id, theme::TEXT_PRIMARY);
-                    let size = vec2((galley.size().x + 14.0).max(28.0), 20.0);
-                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(key_size, Sense::hover());
                     if ui.is_rect_visible(rect) {
                         ui.painter().rect(
                             rect,
@@ -810,7 +1053,92 @@ fn render_about_card(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let about_w = ui.available_width();
-            let about_text_w = (about_w - 56.0 - 330.0 - 16.0).max(180.0);
+            let stacked_actions = about_w < 610.0;
+            let about_text_w = if stacked_actions {
+                (about_w - 56.0 - 12.0).max(160.0)
+            } else {
+                (about_w - 56.0 - 330.0 - 16.0).max(180.0)
+            };
+
+            let render_about_actions = |ui: &mut Ui, actions: &mut Vec<UiAction>| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                if action_button_with_icon(ui, palette, Icon::ExternalLink, "GitHub", false)
+                    .on_hover_text(REPO_URL)
+                    .clicked()
+                {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(REPO_URL));
+                }
+
+                match app.update_status.clone() {
+                    UpdateUiStatus::Checking => {
+                        ui.label(
+                            RichText::new("Checking…")
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.spinner();
+                    }
+                    UpdateUiStatus::Available(release) => {
+                        if action_button_with_icon(
+                            ui,
+                            palette,
+                            Icon::Download,
+                            &format!("Install v{}", release.version),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::InstallAvailableUpdate);
+                        }
+                    }
+                    UpdateUiStatus::Downloading { version, stage, .. } => {
+                        ui.label(
+                            RichText::new(format!("Updating v{version} ({stage})"))
+                                .size(12.0)
+                                .monospace()
+                                .color(palette.primary_hover),
+                        );
+                        ui.spinner();
+                    }
+                    UpdateUiStatus::Applying => {
+                        ui.label(
+                            RichText::new("Restarting…")
+                                .size(12.0)
+                                .color(palette.primary_hover),
+                        );
+                        ui.spinner();
+                    }
+                    UpdateUiStatus::UpToDate => {
+                        if action_button_with_icon(
+                            ui,
+                            palette,
+                            Icon::Refresh,
+                            "Check for updates",
+                            false,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::CheckForUpdates);
+                        }
+                        compact_badge(ui, palette, "Up to date", false);
+                    }
+                    UpdateUiStatus::Idle => {
+                        if action_button_with_icon(
+                            ui,
+                            palette,
+                            Icon::Refresh,
+                            "Check for updates",
+                            false,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::CheckForUpdates);
+                        }
+                    }
+                }
+            };
+
             ui.horizontal(|ui| {
                 // Brand icon with subtle accent halo
                 let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
@@ -868,91 +1196,19 @@ fn render_about_card(
                     },
                 );
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-
-                    if action_button_with_icon(
-                        ui,
-                        palette,
-                        Icon::ExternalLink,
-                        "GitHub",
-                        false,
-                    )
-                    .on_hover_text(REPO_URL)
-                    .clicked()
-                    {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(REPO_URL));
-                    }
-
-                    match app.update_status.clone() {
-                        UpdateUiStatus::Checking => {
-                            ui.label(
-                                RichText::new("Checking…")
-                                    .size(12.0)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-                            ui.spinner();
-                        }
-                        UpdateUiStatus::Available(release) => {
-                            if action_button_with_icon(
-                                ui,
-                                palette,
-                                Icon::Download,
-                                &format!("Install v{}", release.version),
-                                true,
-                            )
-                            .clicked()
-                            {
-                                actions.push(UiAction::InstallAvailableUpdate);
-                            }
-                        }
-                        UpdateUiStatus::Downloading { version, stage, .. } => {
-                            ui.label(
-                                RichText::new(format!("Updating v{version} ({stage})"))
-                                    .size(12.0)
-                                    .monospace()
-                                    .color(palette.primary_hover),
-                            );
-                            ui.spinner();
-                        }
-                        UpdateUiStatus::Applying => {
-                            ui.label(
-                                RichText::new("Restarting…")
-                                    .size(12.0)
-                                    .color(palette.primary_hover),
-                            );
-                            ui.spinner();
-                        }
-                        UpdateUiStatus::UpToDate => {
-                            if action_button_with_icon(
-                                ui,
-                                palette,
-                                Icon::Refresh,
-                                "Check for updates",
-                                false,
-                            )
-                            .clicked()
-                            {
-                                actions.push(UiAction::CheckForUpdates);
-                            }
-                            compact_badge(ui, palette, "Up to date", false);
-                        }
-                        UpdateUiStatus::Idle => {
-                            if action_button_with_icon(
-                                ui,
-                                palette,
-                                Icon::Refresh,
-                                "Check for updates",
-                                false,
-                            )
-                            .clicked()
-                            {
-                                actions.push(UiAction::CheckForUpdates);
-                            }
-                        }
-                    }
-                });
+                if !stacked_actions {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        render_about_actions(ui, actions);
+                    });
+                }
             });
+
+            if stacked_actions {
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    render_about_actions(ui, actions);
+                });
+            }
         });
 }
 

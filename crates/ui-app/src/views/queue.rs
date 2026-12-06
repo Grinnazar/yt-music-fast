@@ -14,9 +14,10 @@ use crate::views;
 /// clickable artists on every row, and right-click context menus.
 pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
     let palette = app.palette();
+    let drawer_w = (ctx.content_rect().width() * 0.34).clamp(250.0, 340.0);
 
     egui::SidePanel::right("up_next_queue_drawer")
-        .exact_width(340.0)
+        .exact_width(drawer_w)
         .resizable(false)
         .frame(
             Frame::new()

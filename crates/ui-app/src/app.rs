@@ -39,6 +39,7 @@ pub struct CliOptions {
     pub demo_view: Option<DemoView>,
     pub demo_cover: Option<DemoCover>,
     pub demo_scrub_hover: bool,
+    pub demo_scale: Option<f32>,
 }
 
 /// Top-level workspace navigation destination.
@@ -140,6 +141,7 @@ pub enum UiAction {
     AdjustLyricsOffset(i64),
     ResetLyricsOffset,
     SetThemeStyle(ThemeStyle),
+    SetUiScale(f32),
     ToggleStylePicker,
     CloseStylePicker,
     SetCloseToTray(bool),
@@ -478,11 +480,19 @@ impl YtMusicApp {
         let art_cache = ArtCache::new(rt_handle.clone());
         let demo_mode = cli.demo_view.is_some();
         let demo_scrub_hover = cli.demo_scrub_hover;
-        let saved_settings = if demo_mode {
+        let mut saved_settings = if demo_mode {
             AppSettings::default()
         } else {
             theme::load_settings()
         };
+        saved_settings.ui_scale = saved_settings.sanitized_ui_scale();
+        if let Some(scale) = cli.demo_scale {
+            saved_settings.ui_scale = theme::clamp_ui_scale(scale);
+        }
+
+        // Apply saved UI zoom cleanly on startup (multiplies OS native DPI without fighting HiDPI).
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        ctx.set_zoom_factor(saved_settings.ui_scale);
 
         // Apply saved audio quality preference immediately to the stream resolver client.
         client.set_audio_quality(saved_settings.audio_quality);
@@ -2590,6 +2600,22 @@ impl YtMusicApp {
                     self.settings.theme_style = style;
                     self.persist_settings();
                 }
+                UiAction::SetUiScale(scale) => {
+                    let clamped = theme::clamp_ui_scale(scale);
+                    if (self.settings.ui_scale - clamped).abs() > 1e-4 {
+                        self.settings.ui_scale = clamped;
+                        ctx.set_zoom_factor(clamped);
+                        self.persist_settings();
+                        if self.active_tab != NavTab::Settings {
+                            self.show_toast(
+                                format!("UI scale: {}", theme::format_ui_scale_percent(clamped)),
+                                false,
+                                false,
+                            );
+                        }
+                        ctx.request_repaint();
+                    }
+                }
                 UiAction::ToggleStylePicker => {
                     self.show_style_picker = !self.show_style_picker;
                 }
@@ -2893,7 +2919,8 @@ impl YtMusicApp {
             });
         }
 
-        // Ctrl+F focuses Search and Ctrl+, opens Settings from anywhere (unless auth modal is open).
+        // Ctrl+F focuses Search, Ctrl+, opens Settings, and Ctrl++/-/0 zooms UI from anywhere
+        // (unless auth modal is open).
         if !self.auth_modal.open {
             let mut global_cmd_consumed = false;
             ctx.input(|i| {
@@ -2902,6 +2929,15 @@ impl YtMusicApp {
                     global_cmd_consumed = true;
                 } else if i.modifiers.command && i.key_pressed(egui::Key::Comma) {
                     actions.push(UiAction::Navigate(NavTab::Settings));
+                    global_cmd_consumed = true;
+                } else if let Some(next_scale) = resolve_zoom_shortcut(
+                    self.settings.ui_scale,
+                    i.modifiers.command && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
+                    i.key_pressed(egui::Key::Minus),
+                    i.key_pressed(egui::Key::Num0),
+                ) {
+                    actions.push(UiAction::SetUiScale(next_scale));
                     global_cmd_consumed = true;
                 }
             });
@@ -3395,6 +3431,28 @@ impl eframe::App for YtMusicApp {
     }
 }
 
+/// Resolves `Ctrl++` (`Ctrl+=`), `Ctrl+-`, and `Ctrl+0` into the next persistent UI scale target.
+fn resolve_zoom_shortcut(
+    current_scale: f32,
+    command_active: bool,
+    zoom_in_pressed: bool,
+    zoom_out_pressed: bool,
+    reset_pressed: bool,
+) -> Option<f32> {
+    if !command_active {
+        return None;
+    }
+    if zoom_in_pressed {
+        Some(theme::step_ui_scale(current_scale, 1))
+    } else if zoom_out_pressed {
+        Some(theme::step_ui_scale(current_scale, -1))
+    } else if reset_pressed {
+        Some(theme::UI_SCALE_DEFAULT)
+    } else {
+        None
+    }
+}
+
 /// Selects the earliest non-`None` one-shot wake delay across concurrent toast and debounced
 /// persistence timers so neither starves the other while preserving zero idle polling.
 fn combine_one_shot_repaint_delays(
@@ -3636,6 +3694,40 @@ mod tests {
                 Some(Duration::from_millis(400)),
             ),
             Some(Duration::from_millis(16))
+        );
+    }
+
+    #[test]
+    fn keyboard_zoom_shortcut_steps_and_resets_ui_scale() {
+        // Without Ctrl/Cmd modifier -> ignored
+        assert_eq!(resolve_zoom_shortcut(1.0, false, true, false, false), None);
+        assert_eq!(resolve_zoom_shortcut(1.0, false, false, true, false), None);
+        assert_eq!(resolve_zoom_shortcut(1.25, false, false, false, true), None);
+
+        // With Ctrl/Cmd -> steps cleanly across presets and resets on Ctrl+0
+        assert_eq!(
+            resolve_zoom_shortcut(1.0, true, true, false, false),
+            Some(1.15)
+        );
+        assert_eq!(
+            resolve_zoom_shortcut(1.15, true, true, false, false),
+            Some(1.25)
+        );
+        assert_eq!(
+            resolve_zoom_shortcut(1.50, true, true, false, false),
+            Some(1.50)
+        );
+        assert_eq!(
+            resolve_zoom_shortcut(1.25, true, false, true, false),
+            Some(1.15)
+        );
+        assert_eq!(
+            resolve_zoom_shortcut(0.90, true, false, true, false),
+            Some(0.90)
+        );
+        assert_eq!(
+            resolve_zoom_shortcut(1.40, true, false, false, true),
+            Some(theme::UI_SCALE_DEFAULT)
         );
     }
 }

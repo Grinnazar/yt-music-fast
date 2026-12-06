@@ -40,6 +40,7 @@ pub fn render_full(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction
         .inner_margin(Margin::symmetric(24, 20))
         .show(ui, |ui| {
             // Header bar: Back/Forward + title + source badge + offset controls
+            let compact_header = ui.available_width() < 640.0;
             ui.horizontal(|ui| {
                 views::render_nav_history_buttons(app, ui, actions);
                 ui.add_space(10.0);
@@ -50,18 +51,35 @@ pub fn render_full(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
-                ui.add_space(10.0);
-                render_source_badge(ui, &palette, &app.lyrics_state.lyrics);
+                if !compact_header {
+                    ui.add_space(10.0);
+                    render_source_badge(ui, &palette, &app.lyrics_state.lyrics);
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    render_offset_controls_rtl_safe(
-                        ui,
-                        &palette,
-                        app.lyrics_state.offset_ms,
-                        actions,
-                    );
-                });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        render_offset_controls_rtl_safe(
+                            ui,
+                            &palette,
+                            app.lyrics_state.offset_ms,
+                            actions,
+                        );
+                    });
+                }
             });
+
+            if compact_header {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    render_source_badge(ui, &palette, &app.lyrics_state.lyrics);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        render_offset_controls_rtl_safe(
+                            ui,
+                            &palette,
+                            app.lyrics_state.offset_ms,
+                            actions,
+                        );
+                    });
+                });
+            }
 
             ui.add_space(16.0);
 
@@ -96,9 +114,10 @@ pub fn render_full(app: &mut YtMusicApp, ui: &mut Ui, actions: &mut Vec<UiAction
 /// Toggleable right-hand Karaoke side panel (~356px) that overlays alongside any library page.
 pub fn render_side_panel(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
     let palette = app.palette();
+    let panel_w = (ctx.content_rect().width() * 0.36).clamp(260.0, 356.0);
 
     egui::SidePanel::right("karaoke_side_panel")
-        .exact_width(356.0)
+        .exact_width(panel_w)
         .resizable(false)
         .frame(
             Frame::new()

@@ -85,6 +85,12 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                 .data_mut(|d| d.get_temp::<f32>(card_h_id))
                 .unwrap_or(default_bottom_h);
             let nav_max_h = (ui.available_height() - prev_bottom_h - 6.0).max(84.0);
+            // Tighten nav row rhythm gracefully on compact/high-zoom viewports (e.g. 150% scale)
+            // so all 7 nav destinations (including Settings) stay visible without clipping.
+            let compact_nav = nav_max_h < 296.0;
+            let nav_item_h = if compact_nav { 25.0 } else { 29.0 };
+            let section_gap = if compact_nav { 3.0 } else { 6.0 };
+            let caption_gap = if compact_nav { 1.0 } else { 2.0 };
 
             // Scrollable navigation region (never overflows or pushes footer off-screen)
             egui::ScrollArea::vertical()
@@ -92,10 +98,10 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                 .max_height(nav_max_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = if compact_nav { 1.0 } else { 2.0 };
 
                     section_caption(ui, "LIBRARY");
-                    ui.add_space(2.0);
+                    ui.add_space(caption_gap);
 
                     nav_item(
                         ui,
@@ -104,6 +110,7 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                         "Discover",
                         app.active_tab == NavTab::Discover,
                         None,
+                        nav_item_h,
                         || actions.push(UiAction::Navigate(NavTab::Discover)),
                     );
                     nav_item(
@@ -117,6 +124,7 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                         "Liked Songs",
                         app.active_tab == NavTab::LikedSongs,
                         None,
+                        nav_item_h,
                         || actions.push(UiAction::Navigate(NavTab::LikedSongs)),
                     );
                     nav_item(
@@ -126,6 +134,7 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                         "Playlists",
                         app.active_tab == NavTab::Playlists,
                         None,
+                        nav_item_h,
                         || actions.push(UiAction::Navigate(NavTab::Playlists)),
                     );
                     nav_item(
@@ -135,6 +144,7 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                         "Search",
                         app.active_tab == NavTab::Search,
                         Some("Ctrl+F"),
+                        nav_item_h,
                         || actions.push(UiAction::Navigate(NavTab::Search)),
                     );
 
@@ -151,12 +161,21 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                                 if req.is_empty() { None } else { Some(req) }
                             })
                             .unwrap_or("Artist");
-                        nav_item(ui, &palette, Icon::Artist, artist_label, true, None, || {});
+                        nav_item(
+                            ui,
+                            &palette,
+                            Icon::Artist,
+                            artist_label,
+                            true,
+                            None,
+                            nav_item_h,
+                            || {},
+                        );
                     }
 
-                    ui.add_space(6.0);
+                    ui.add_space(section_gap);
                     section_caption(ui, "NOW PLAYING");
-                    ui.add_space(2.0);
+                    ui.add_space(caption_gap);
 
                     let karaoke_active =
                         app.active_tab == NavTab::Karaoke || app.show_karaoke_panel;
@@ -167,6 +186,7 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                         "Karaoke Lyrics",
                         karaoke_active,
                         Some("L"),
+                        nav_item_h,
                         || actions.push(UiAction::OpenFullKaraoke),
                     );
 
@@ -182,12 +202,13 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                         "Up Next Queue",
                         app.show_queue_drawer,
                         queue_badge.as_deref(),
+                        nav_item_h,
                         || actions.push(UiAction::ToggleQueueDrawer),
                     );
 
-                    ui.add_space(6.0);
+                    ui.add_space(section_gap);
                     section_caption(ui, "SYSTEM");
-                    ui.add_space(2.0);
+                    ui.add_space(caption_gap);
 
                     nav_item(
                         ui,
@@ -196,6 +217,7 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
                         "Settings",
                         app.active_tab == NavTab::Settings,
                         Some("Ctrl+,"),
+                        nav_item_h,
                         || actions.push(UiAction::Navigate(NavTab::Settings)),
                     );
                 });
@@ -227,7 +249,9 @@ pub fn render_style_picker_popover(
     let palette = app.palette();
     let screen = ctx.content_rect();
     let pop_w = 238.0;
-    let est_h = 392.0;
+    let max_pop_h = (screen.height() - theme::PLAYER_BAR_HEIGHT - 24.0).max(160.0);
+    let est_h = 392.0_f32.min(max_pop_h);
+    let list_max_h = (max_pop_h - 68.0).max(96.0);
 
     let anchor_y = app
         .style_button_rect
@@ -294,86 +318,101 @@ pub fn render_style_picker_popover(
                     });
 
                     ui.add_space(8.0);
-                    ui.spacing_mut().item_spacing.y = 3.0;
+                    egui::ScrollArea::vertical()
+                        .id_salt("style_picker_scroll")
+                        .max_height(list_max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
 
-                    for &style in ThemeStyle::ALL {
-                        let selected = app.theme_style == style;
-                        let w = ui.available_width();
-                        let (row_rect, resp) =
-                            ui.allocate_exact_size(vec2(w, 29.0), Sense::click());
-                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                            for &style in ThemeStyle::ALL {
+                                let selected = app.theme_style == style;
+                                let w = ui.available_width();
+                                let (row_rect, resp) =
+                                    ui.allocate_exact_size(vec2(w, 29.0), Sense::click());
+                                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
-                        if ui.is_rect_visible(row_rect) {
-                            let hovered = resp.hovered();
-                            let hover_t = anim::hover_t(ui.ctx(), resp.id.with("sty_h"), hovered);
-                            let sel_t = anim::active_t(ui.ctx(), resp.id.with("sty_s"), selected);
+                                if ui.is_rect_visible(row_rect) {
+                                    let hovered = resp.hovered();
+                                    let hover_t =
+                                        anim::hover_t(ui.ctx(), resp.id.with("sty_h"), hovered);
+                                    let sel_t =
+                                        anim::active_t(ui.ctx(), resp.id.with("sty_s"), selected);
 
-                            if sel_t > 0.01 {
-                                ui.painter().rect(
-                                    row_rect,
-                                    CornerRadius::same(8),
-                                    theme::with_alpha(
-                                        palette.primary_soft,
-                                        (sel_t * 255.0).round() as u8,
-                                    ),
-                                    Stroke::new(
-                                        1.0_f32,
-                                        theme::with_alpha(
-                                            palette.primary,
-                                            (sel_t * 255.0).round() as u8,
-                                        ),
-                                    ),
-                                    StrokeKind::Inside,
-                                );
+                                    if sel_t > 0.01 {
+                                        ui.painter().rect(
+                                            row_rect,
+                                            CornerRadius::same(8),
+                                            theme::with_alpha(
+                                                palette.primary_soft,
+                                                (sel_t * 255.0).round() as u8,
+                                            ),
+                                            Stroke::new(
+                                                1.0_f32,
+                                                theme::with_alpha(
+                                                    palette.primary,
+                                                    (sel_t * 255.0).round() as u8,
+                                                ),
+                                            ),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
+                                    if hover_t > 0.01 && sel_t < 0.99 {
+                                        ui.painter().rect_filled(
+                                            row_rect,
+                                            CornerRadius::same(8),
+                                            theme::with_alpha(
+                                                palette.bg_hover,
+                                                (hover_t * (1.0 - sel_t) * 235.0).round() as u8,
+                                            ),
+                                        );
+                                    }
+
+                                    let swatch_center =
+                                        pos2(row_rect.min.x + 17.0, row_rect.center().y);
+                                    paint_theme_swatch(
+                                        ui.painter(),
+                                        swatch_center,
+                                        7.0,
+                                        style,
+                                        &palette,
+                                    );
+
+                                    let text_color = theme::lerp_rgba(
+                                        theme::TEXT_SECONDARY,
+                                        theme::TEXT_PRIMARY,
+                                        sel_t.max(hover_t),
+                                    );
+                                    ui.painter().text(
+                                        pos2(row_rect.min.x + 33.0, row_rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        style.display_name(),
+                                        egui::FontId::proportional(12.2),
+                                        text_color,
+                                    );
+
+                                    if sel_t > 0.02 {
+                                        let check_rect = Rect::from_center_size(
+                                            pos2(row_rect.max.x - 15.0, row_rect.center().y),
+                                            Vec2::splat(12.0 * (0.85 + 0.15 * sel_t)),
+                                        );
+                                        icons::paint_icon(
+                                            ui.painter(),
+                                            check_rect,
+                                            Icon::Check,
+                                            theme::with_alpha(
+                                                palette.primary_hover,
+                                                (sel_t * 255.0).round() as u8,
+                                            ),
+                                        );
+                                    }
+                                }
+
+                                if resp.clicked() {
+                                    actions.push(UiAction::SetThemeStyle(style));
+                                }
                             }
-                            if hover_t > 0.01 && sel_t < 0.99 {
-                                ui.painter().rect_filled(
-                                    row_rect,
-                                    CornerRadius::same(8),
-                                    theme::with_alpha(
-                                        palette.bg_hover,
-                                        (hover_t * (1.0 - sel_t) * 235.0).round() as u8,
-                                    ),
-                                );
-                            }
-
-                            let swatch_center = pos2(row_rect.min.x + 17.0, row_rect.center().y);
-                            paint_theme_swatch(ui.painter(), swatch_center, 7.0, style, &palette);
-
-                            let text_color = theme::lerp_rgba(
-                                theme::TEXT_SECONDARY,
-                                theme::TEXT_PRIMARY,
-                                sel_t.max(hover_t),
-                            );
-                            ui.painter().text(
-                                pos2(row_rect.min.x + 33.0, row_rect.center().y),
-                                Align2::LEFT_CENTER,
-                                style.display_name(),
-                                egui::FontId::proportional(12.2),
-                                text_color,
-                            );
-
-                            if sel_t > 0.02 {
-                                let check_rect = Rect::from_center_size(
-                                    pos2(row_rect.max.x - 15.0, row_rect.center().y),
-                                    Vec2::splat(12.0 * (0.85 + 0.15 * sel_t)),
-                                );
-                                icons::paint_icon(
-                                    ui.painter(),
-                                    check_rect,
-                                    Icon::Check,
-                                    theme::with_alpha(
-                                        palette.primary_hover,
-                                        (sel_t * 255.0).round() as u8,
-                                    ),
-                                );
-                            }
-                        }
-
-                        if resp.clicked() {
-                            actions.push(UiAction::SetThemeStyle(style));
-                        }
-                    }
+                        });
                 });
         });
 
@@ -700,6 +739,7 @@ fn section_caption(ui: &mut Ui, label: &str) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn nav_item(
     ui: &mut Ui,
     palette: &AlbumPalette,
@@ -707,10 +747,10 @@ fn nav_item(
     label: &str,
     active: bool,
     trailing: Option<&str>,
+    h: f32,
     on_click: impl FnOnce(),
 ) {
     let w = ui.available_width();
-    let h = 29.0;
     let (rect, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
 

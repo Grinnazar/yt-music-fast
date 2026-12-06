@@ -523,11 +523,67 @@ fn default_volume() -> f32 {
     0.85
 }
 
+/// Minimum supported user UI scale factor (`85%`).
+pub const UI_SCALE_MIN: f32 = 0.85;
+/// Maximum supported user UI scale factor (`150%`).
+pub const UI_SCALE_MAX: f32 = 1.50;
+/// Default UI scale factor (`100%`).
+pub const UI_SCALE_DEFAULT: f32 = 1.0;
+/// Discrete UI scale presets offered in Settings and keyboard zoom steps.
+pub const UI_SCALE_PRESETS: &[f32] = &[0.90, 1.00, 1.15, 1.25, 1.40, 1.50];
+
+pub const fn default_ui_scale() -> f32 {
+    UI_SCALE_DEFAULT
+}
+
+/// Clamps a UI scale factor into `[0.85, 1.50]`, rejecting NaN/infinite values back to `1.0`.
+pub fn clamp_ui_scale(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(UI_SCALE_MIN, UI_SCALE_MAX)
+    } else {
+        UI_SCALE_DEFAULT
+    }
+}
+
+/// Steps `current` up (`delta > 0`) or down (`delta < 0`) across `UI_SCALE_PRESETS`.
+pub fn step_ui_scale(current: f32, delta: i32) -> f32 {
+    let cur = clamp_ui_scale(current);
+    if delta > 0 {
+        UI_SCALE_PRESETS
+            .iter()
+            .copied()
+            .find(|&p| p > cur + 0.005)
+            .unwrap_or_else(|| {
+                let max_preset = *UI_SCALE_PRESETS.last().unwrap_or(&UI_SCALE_MAX);
+                cur.max(max_preset)
+            })
+    } else if delta < 0 {
+        UI_SCALE_PRESETS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&p| p < cur - 0.005)
+            .unwrap_or_else(|| {
+                let min_preset = *UI_SCALE_PRESETS.first().unwrap_or(&UI_SCALE_MIN);
+                cur.min(min_preset)
+            })
+    } else {
+        cur
+    }
+}
+
+/// Formats a UI scale factor as a clean integer percentage string (e.g. `"125%"`).
+pub fn format_ui_scale_percent(scale: f32) -> String {
+    format!("{}%", (clamp_ui_scale(scale) * 100.0).round() as u32)
+}
+
 /// Persisted user UI & playback preferences saved in `<config_dir>/settings.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub theme_style: ThemeStyle,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
     #[serde(default = "default_true")]
@@ -552,6 +608,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme_style: ThemeStyle::default(),
+            ui_scale: UI_SCALE_DEFAULT,
             close_to_tray: true,
             animations_enabled: true,
             auto_check_updates: true,
@@ -574,6 +631,11 @@ impl AppSettings {
             default_volume()
         }
     }
+
+    /// Returns a sanitized UI scale value in `[0.85, 1.50]`, falling back to `1.0` if non-finite.
+    pub fn sanitized_ui_scale(&self) -> f32 {
+        clamp_ui_scale(self.ui_scale)
+    }
 }
 
 /// Returns `<config_dir>/settings.json`.
@@ -593,10 +655,12 @@ pub fn load_settings() -> AppSettings {
 
 /// Loads `AppSettings` from an explicit path, returning defaults on error.
 pub fn load_settings_from_path(path: &Path) -> AppSettings {
-    match std::fs::read_to_string(path) {
+    let mut settings: AppSettings = match std::fs::read_to_string(path) {
         Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
         Err(_) => AppSettings::default(),
-    }
+    };
+    settings.ui_scale = settings.sanitized_ui_scale();
+    settings
 }
 
 /// Saves `AppSettings` atomically to `<config_dir>/settings.json`.
@@ -730,6 +794,9 @@ pub fn configure_context(ctx: &egui::Context) {
     style.interaction.selectable_labels = false;
 
     ctx.set_style(style);
+    // Disable egui's unpersisted built-in keyboard zoom so Resona's persistent
+    // AppSettings.ui_scale stays the single source of truth.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
 }
 
 /// Applies the active `AlbumPalette` to `egui::Context` visuals cleanly.
@@ -1520,6 +1587,7 @@ mod tests {
         let tmp = std::env::temp_dir().join("resona_settings_test.json");
         let saved = AppSettings {
             theme_style: ThemeStyle::PitchBlack,
+            ui_scale: 1.25,
             close_to_tray: false,
             animations_enabled: false,
             auto_check_updates: false,
@@ -1535,12 +1603,15 @@ mod tests {
         assert_eq!(loaded, saved);
         let _ = std::fs::remove_file(&tmp);
 
-        // Legacy v0.2.1 settings.json without `close_to_tray` or `animations_enabled` defaults both to `true`.
+        // Legacy v0.2.1 settings.json without `close_to_tray`, `animations_enabled`, or `ui_scale`
+        // preserves defaults cleanly.
         let legacy: AppSettings =
             serde_json::from_str(r#"{"theme_style":"ObsidianCrimson"}"#).expect("legacy json");
         assert_eq!(legacy.theme_style, ThemeStyle::ObsidianCrimson);
+        assert!((legacy.ui_scale - UI_SCALE_DEFAULT).abs() < 1e-6);
         assert!(legacy.close_to_tray);
         assert!(legacy.animations_enabled);
+        assert!((AppSettings::default().ui_scale - UI_SCALE_DEFAULT).abs() < 1e-6);
         assert!(AppSettings::default().close_to_tray);
         assert!(AppSettings::default().animations_enabled);
     }
@@ -1551,6 +1622,7 @@ mod tests {
         let parsed: AppSettings =
             serde_json::from_str(legacy_json).expect("v0.2.1 settings.json must deserialize");
         assert_eq!(parsed.theme_style, ThemeStyle::PitchBlack);
+        assert!((parsed.ui_scale - 1.0).abs() < 1e-6);
         assert!(parsed.close_to_tray);
         assert!(parsed.animations_enabled);
         assert!(parsed.auto_check_updates);
@@ -1572,5 +1644,79 @@ mod tests {
         assert!((bad_vol.sanitized_volume() - 0.85).abs() < 1e-6);
         bad_vol.saved_volume = 1.8;
         assert!((bad_vol.sanitized_volume() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ui_scale_clamping_nan_stepping_and_v030_compat() {
+        // v0.3.0 settings.json without `ui_scale` deserializes cleanly with default 1.0
+        let v030_json = r#"{
+            "theme_style": "MidnightBlue",
+            "close_to_tray": true,
+            "animations_enabled": false,
+            "auto_check_updates": true,
+            "launch_at_login": false,
+            "autoplay_radio": true,
+            "remember_volume": true,
+            "saved_volume": 0.72,
+            "saved_muted": false,
+            "audio_quality": "High"
+        }"#;
+        let parsed: AppSettings =
+            serde_json::from_str(v030_json).expect("v0.3.0 settings.json must deserialize");
+        assert_eq!(parsed.theme_style, ThemeStyle::MidnightBlue);
+        assert!((parsed.ui_scale - 1.0).abs() < 1e-6);
+        assert!((parsed.sanitized_ui_scale() - 1.0).abs() < 1e-6);
+
+        // Out-of-range and non-finite clamping
+        assert!((clamp_ui_scale(f32::NAN) - 1.0).abs() < 1e-6);
+        assert!((clamp_ui_scale(f32::INFINITY) - 1.0).abs() < 1e-6);
+        assert!((clamp_ui_scale(f32::NEG_INFINITY) - 1.0).abs() < 1e-6);
+        assert!((clamp_ui_scale(-1.0) - UI_SCALE_MIN).abs() < 1e-6);
+        assert!((clamp_ui_scale(0.50) - UI_SCALE_MIN).abs() < 1e-6);
+        assert!((clamp_ui_scale(0.85) - 0.85).abs() < 1e-6);
+        assert!((clamp_ui_scale(1.0) - 1.0).abs() < 1e-6);
+        assert!((clamp_ui_scale(1.25) - 1.25).abs() < 1e-6);
+        assert!((clamp_ui_scale(1.50) - 1.50).abs() < 1e-6);
+        assert!((clamp_ui_scale(3.00) - UI_SCALE_MAX).abs() < 1e-6);
+
+        // Loading out-of-range JSON from disk clamps ui_scale automatically
+        let tmp_high = std::env::temp_dir().join("resona_ui_scale_high_test.json");
+        std::fs::write(&tmp_high, r#"{"ui_scale": 4.25}"#).expect("write high scale");
+        let loaded_high = load_settings_from_path(&tmp_high);
+        assert!((loaded_high.ui_scale - UI_SCALE_MAX).abs() < 1e-6);
+        let _ = std::fs::remove_file(&tmp_high);
+
+        let tmp_low = std::env::temp_dir().join("resona_ui_scale_low_test.json");
+        std::fs::write(&tmp_low, r#"{"ui_scale": 0.20}"#).expect("write low scale");
+        let loaded_low = load_settings_from_path(&tmp_low);
+        assert!((loaded_low.ui_scale - UI_SCALE_MIN).abs() < 1e-6);
+        let _ = std::fs::remove_file(&tmp_low);
+
+        // Keyboard zoom stepping up across all presets
+        let mut s = 0.90;
+        let expected_up = [1.00, 1.15, 1.25, 1.40, 1.50, 1.50];
+        for exp in expected_up {
+            s = step_ui_scale(s, 1);
+            assert!((s - exp).abs() < 1e-6, "expected {exp}, got {s}");
+        }
+
+        // Keyboard zoom stepping down across all presets
+        let expected_down = [1.40, 1.25, 1.15, 1.00, 0.90, 0.90];
+        for exp in expected_down {
+            s = step_ui_scale(s, -1);
+            assert!((s - exp).abs() < 1e-6, "expected {exp}, got {s}");
+        }
+
+        // Intermediate / custom / NaN values
+        assert!((step_ui_scale(1.20, 1) - 1.25).abs() < 1e-6);
+        assert!((step_ui_scale(1.20, -1) - 1.15).abs() < 1e-6);
+        assert!((step_ui_scale(0.85, 1) - 0.90).abs() < 1e-6);
+        assert!((step_ui_scale(0.85, -1) - 0.85).abs() < 1e-6);
+        assert!((step_ui_scale(f32::NAN, 1) - 1.15).abs() < 1e-6);
+        assert!((step_ui_scale(1.25, 0) - 1.25).abs() < 1e-6);
+
+        assert_eq!(format_ui_scale_percent(1.0), "100%");
+        assert_eq!(format_ui_scale_percent(1.25), "125%");
+        assert_eq!(format_ui_scale_percent(f32::NAN), "100%");
     }
 }

@@ -36,6 +36,18 @@ enum ParseOutcome {
     Help,
 }
 
+fn parse_demo_scale(val: &str) -> Result<f32, String> {
+    let parsed: f32 = val.trim().parse().map_err(|_| {
+        format!("invalid --demo-scale '{val}'; expected a number between 0.85 and 1.50 (e.g. 1.25)")
+    })?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return Err(format!(
+            "invalid --demo-scale '{val}'; expected a finite positive number between 0.85 and 1.50"
+        ));
+    }
+    Ok(theme::clamp_ui_scale(parsed))
+}
+
 fn parse_cli_args<I>(args: I) -> Result<ParseOutcome, String>
 where
     I: IntoIterator<Item = String>,
@@ -98,6 +110,13 @@ where
                 )
             })?;
             opts.demo_cover = Some(cover);
+        } else if arg == "--demo-scale" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing scale factor after --demo-scale".to_owned())?;
+            opts.demo_scale = Some(parse_demo_scale(&val)?);
+        } else if let Some(val) = arg.strip_prefix("--demo-scale=") {
+            opts.demo_scale = Some(parse_demo_scale(val)?);
         } else {
             return Err(format!("unknown argument '{arg}' (use --help for usage)"));
         }
@@ -120,6 +139,7 @@ fn print_usage() {
          \t--demo-cover <indigo|emerald|amber|crimson|magenta|cyan|teal|violet|black|silver>\n\
          \t                                                           Override active demo album cover color\n\
          \t--demo-scrub-hover                                         Force scrub-bar hover preview for screenshots\n\
+         \t--demo-scale <0.85..1.50>                                  Override UI scale factor for screenshots & previews\n\
          \t-V, --version                                              Print version information\n\
          \t-h, --help                                                 Print this help message",
         updater::CURRENT_VERSION
@@ -312,11 +332,26 @@ mod tests {
             "resona".into(),
             "--demo-view".into(),
             "settings".into(),
+            "--demo-scale".into(),
+            "1.25".into(),
         ])
-        .expect("parse settings demo view");
+        .expect("parse settings demo view with scale");
         assert!(matches!(
             settings_out,
-            ParseOutcome::Run(opts) if opts.demo_view == Some(DemoView::Settings)
+            ParseOutcome::Run(opts)
+                if opts.demo_view == Some(DemoView::Settings)
+                    && opts.demo_scale.is_some_and(|s| (s - 1.25).abs() < 1e-6)
         ));
+
+        let eq_scale = parse_cli_args(["resona".into(), "--demo-scale=2.5".into()])
+            .expect("parse = demo scale clamps high values");
+        assert!(matches!(
+            eq_scale,
+            ParseOutcome::Run(opts)
+                if opts.demo_scale.is_some_and(|s| (s - theme::UI_SCALE_MAX).abs() < 1e-6)
+        ));
+        assert!(parse_cli_args(["resona".into(), "--demo-scale".into(), "abc".into()]).is_err());
+        assert!(parse_cli_args(["resona".into(), "--demo-scale".into(), "NaN".into()]).is_err());
+        assert!(parse_cli_args(["resona".into(), "--demo-scale".into(), "0".into()]).is_err());
     }
 }

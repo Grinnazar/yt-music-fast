@@ -34,12 +34,21 @@ pub fn render(app: &mut YtMusicApp, ctx: &egui::Context, actions: &mut Vec<UiAct
             // 1. Full-width top-edge interactive scrub bar
             render_scrub_bar(app, ui, &palette, actions);
 
-            // 2. Three-column player controls row
+            // 2. Three-column player controls row (never overflows at 125% / 150% zoom)
             let content_rect = ui.available_rect_before_wrap().shrink2(vec2(18.0, 2.0));
             let total_w = content_rect.width().max(300.0);
-            let left_w = (total_w * 0.33).clamp(210.0, 380.0);
-            let right_w = (total_w * 0.28).clamp(215.0, 330.0);
-            let center_w = (total_w - left_w - right_w).max(224.0);
+            let center_min = 224.0;
+            let min_left = if total_w < 680.0 { 176.0 } else { 210.0 };
+            let min_right = if total_w < 680.0 { 182.0 } else { 215.0 };
+            let mut left_w = (total_w * 0.33).clamp(min_left, 380.0);
+            let mut right_w = (total_w * 0.28).clamp(min_right, 330.0);
+            let max_sides = (total_w - center_min).max(160.0);
+            if left_w + right_w > max_sides {
+                let scale = max_sides / (left_w + right_w);
+                left_w *= scale;
+                right_w *= scale;
+            }
+            let center_w = (total_w - left_w - right_w).max(0.0);
 
             let left_rect =
                 Rect::from_min_size(content_rect.min, vec2(left_w, content_rect.height()));
@@ -323,7 +332,7 @@ fn render_left_track_cluster(
         ui.add_space(10.0);
 
         // Title (+ compact inline playing equalizer bars) + Clickable Artists (flex width)
-        let text_w = (ui.available_width() - 72.0).max(76.0);
+        let text_w = (ui.available_width() - 80.0).max(56.0);
         ui.allocate_ui_with_layout(
             vec2(text_w, 46.0),
             Layout::top_down(Align::LEFT),
@@ -635,7 +644,8 @@ fn render_right_tools(
 }
 
 fn render_volume_slider(ui: &mut Ui, palette: &AlbumPalette, value: f32) -> Option<f32> {
-    let slider_w = 96.0;
+    // Leaves room for Mute (30) + Queue (32) + Karaoke (32) + 3×8px spacing = 118px.
+    let slider_w = (ui.available_width() - 118.0).clamp(64.0, 96.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(slider_w, 24.0), Sense::click_and_drag());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
