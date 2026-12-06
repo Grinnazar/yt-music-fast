@@ -37,10 +37,10 @@ What it does:
 
 ### Fedora Native `.rpm` Package
 
-Download `resona-0.3.0-1.x86_64.rpm` from [GitHub Releases](https://github.com/Grinnazar/yt-music-fast/releases/latest) and install with DNF:
+Download `resona-0.3.1-1.x86_64.rpm` from [GitHub Releases](https://github.com/Grinnazar/yt-music-fast/releases/latest) and install with DNF:
 
 ```bash
-sudo dnf install ./resona-0.3.0-1.x86_64.rpm
+sudo dnf install ./resona-0.3.1-1.x86_64.rpm
 ```
 
 Installs `/usr/bin/resona`, `/usr/share/applications/resona.desktop`, and `hicolor` SVG/PNG icons system-wide.
@@ -61,12 +61,13 @@ Installs `/usr/bin/resona`, `/usr/share/applications/resona.desktop`, and `hicol
   - Built-in **Style** picker in the sidebar with **10 persisted Theme Styles**: `Auto (Album Art)`, `Pitch Black (AMOLED)`, `Graphite Mono`, `Obsidian Crimson`, `Midnight Blue`, `Emerald Night`, `Warm Amber`, `Violet Synth`, `Rose Quartz`, and `Teal Wave` (saved to `settings.json`).
   - Smooth 400 ms ease-out transitions that halt repaints completely once settled or minimized.
 - **Obsidian Studio Settings Menu (`Ctrl+,`)**:
-  - Dedicated Settings view with 6 organized cards: **Appearance** (10 theme preset swatches + animations toggle), **Window & System** (minimize-to-tray, cross-platform launch at login, startup update checks, OS desktop integration), **Playback & Audio** (`Auto` / `High` / `Normal` stream quality selector, autoplay similar tracks, remembered volume & mute, live audio backend status), **Account & Storage** (Google session status, artwork cache VRAM stats & clear button, config folder shortcut), **Keyboard Shortcuts**, and **About Resona**.
+  - Dedicated Settings view with 6 organized cards: **Appearance** (10 theme preset swatches, optional **UI Scale** setting from `85%` to `150%` with presets & `Ctrl++`/`Ctrl+-`/`Ctrl+0` zoom shortcuts, and animations toggle), **Window & System** (minimize-to-tray, cross-platform launch at login, startup update checks, OS desktop integration), **Playback & Audio** (`Auto` / `High` / `Normal` stream quality selector, autoplay similar tracks, remembered volume & mute, live audio backend status), **Account & Storage** (Google session status, artwork cache VRAM stats & clear button, config folder shortcut), **Keyboard Shortcuts**, and **About Resona**.
   - All preferences persist cleanly to `settings.json` with automatic backward compatibility.
-- **Cross-Platform System Tray & Background Playback**:
+- **Cross-Platform System Tray, Single-Instance Wakeup & Background Playback**:
   - Pure-Rust D-Bus `StatusNotifierItem` (`ksni`) on Linux and native Win32 notification area (`tray-icon`) on Windows — zero GTK or C system library requirements.
   - Closing the window optionally minimizes Resona to the system tray / Windows hidden icons while music, radio continuation, and OS media controls continue uninterrupted with **0.00% hidden UI CPU**.
   - Left-click / activate restores and focuses Resona immediately; right-click provides live track status, Show/Hide, Play/Pause, Next, Previous, and Quit Resona (or press `Ctrl+Q` anytime for a full exit).
+  - **Single-Instance Lock & Foreground Activation**: Launching Resona again from your desktop launcher, shortcut, or terminal wakes and focuses the already-running window/tray instance via local IPC (Unix domain socket on Linux; Windows named pipe + mutex on Windows) instead of spawning duplicate processes.
 - **Focused Playing & QoL Micro-Animations**:
   - Live 3-bar organic playing equalizer on active track rows, cards, queue items, and player bar, smooth sub-millisecond scrub-bar interpolation, subtle artwork & karaoke breathing accents, smooth album-art fade-ins, tactile hover/press feedback, like pulse, and crisp view/toast transitions.
   - **Strictly focus-gated**: continuous playback repaints run only while playing, focused, visible, and enabled — pausing immediately to zero continuous repaints whenever unfocused, minimized/hidden in tray, paused, or disabled in Settings.
@@ -74,10 +75,10 @@ Installs `/usr/bin/resona`, `/usr/share/applications/resona.desktop`, and `hicol
   - Click any artist link (Player Bar, Karaoke stage, Discover, Search, Liked Songs, Playlists/Albums, Queue) to open full YouTube Music Artist pages with hero banners, subscriber counts, expandable bio, **Top Songs** (*See all songs*), **Albums**, **Singles & EPs**, and **Fans Might Also Like**.
 - **Interactive UI Polish**:
   - Unclipped foreground scrub-bar thumb with floating timestamp preview pill, per-card album-color hover glows, right-click track context menus (`Play now`, `Play next`, `Add to queue`, `Go to artist`), and Back/Forward history (`Alt+Left` / `Alt+Right`, mouse side buttons).
-- **Bounded 8 MiB Sliding-Window Audio Engine**:
-  - Direct MP4/AAC stream resolution via YouTube InnerTube (`VISIONOS` primary with mid-file Range verification and `IOS`/`ANDROID_VR` fallback) and pure-Rust `symphonia` decoding.
-  - Streams audio in 256 KiB HTTP `Range` chunks inside a strictly bounded **32-slot (8 MiB max) LRU cache** with a pinned 64 KiB header prefix for instant seeking and automatic HTTP 403/410 URL refresh.
-  - Native audio output: runtime `dlopen` of `libpulse-simple.so.0` (PipeWire / PulseAudio, ALSA fallback) on Linux; native `cpal` WASAPI with automatic resampling on Windows.
+- **Bounded 8 MiB Sliding-Window Audio Engine & Instant Playback**:
+  - Direct MP4/AAC stream resolution via YouTube InnerTube (`VISIONOS` primary with mid-file Range verification and `IOS`/`ANDROID_VR` fallback), a persistent warm `boa_engine` JS cipher worker + disk cache, proactive startup warming & next-track stream prefetching, and pure-Rust `symphonia` decoding.
+  - Streams audio with progressive chunk-0 playback start in 256 KiB HTTP `Range` chunks inside a strictly bounded **32-slot (8 MiB max) LRU cache** with a pinned 64 KiB header prefix for instant seeking and automatic HTTP 403/410 URL refresh.
+  - Native audio output with warm device reuse across track switches: runtime `dlopen` of `libpulse-simple.so.0` (PipeWire / PulseAudio, ALSA fallback) on Linux; native `cpal` WASAPI with automatic resampling on Windows.
 - **Live Karaoke Synchronized Lyrics**:
   - Dual-source zero-API-key pipeline: YouTube Music timed lyrics (`ANDROID_MUSIC`) with automatic fallback to [LRCLIB](https://lrclib.net) synced LRC lyrics and plain-text fallback.
   - Full-stage Karaoke view and side panel with smooth intra-line progress fill, auto-centering scroll, click-to-seek, and `±0.25s` timing offset controls.
@@ -162,6 +163,7 @@ Active whenever no text field is focused:
 | `Alt+Left` / `Alt+Right` | Navigate Back / Forward through page history |
 | `Ctrl+F` | Focus Search bar (works from anywhere) |
 | `Ctrl+,` | Open Settings (works from anywhere) |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom UI scale up / down / reset to 100% (works from anywhere) |
 | `Ctrl+Q` | Quit Resona completely (bypasses close-to-tray) |
 
 ## CLI Options
@@ -177,5 +179,7 @@ OPTIONS:
     --demo-cover <indigo|emerald|amber|crimson|magenta|cyan|violet|black|silver|teal>
                                                                                     Select demo cover art palette
     --demo-scrub-hover                                                              Show hovered scrub knob & timestamp pill in demo mode
+    --demo-scale <0.85..1.50>                                                       Override UI scale factor for screenshots & previews
+    -V, --version                                                                   Print version information
     -h, --help                                                                      Print help message
 ```

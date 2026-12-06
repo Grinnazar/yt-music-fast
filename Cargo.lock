@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "audio-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cpal",
  "libloading 0.9.1",
@@ -4796,7 +4796,7 @@ dependencies = [
 
 [[package]]
 name = "ui-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "audio-engine",
  "directories",
@@ -5865,7 +5865,7 @@ dependencies = [
 
 [[package]]
 name = "ytm-api"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "boa_engine",
  "directories",
@@ -5884,7 +5884,7 @@ dependencies = [
 
 [[package]]
 name = "ytm-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",

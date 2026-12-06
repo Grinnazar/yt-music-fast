@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           resona
-Version:        0.3.0
+Version:        0.3.1
 Release:        1%{?dist}
 Summary:        Native YouTube Music Studio
 License:        MIT
@@ -42,6 +42,11 @@ install -Dm0644 %{SOURCE4} %{buildroot}%{_datadir}/icons/hicolor/64x64/apps/reso
 %{_datadir}/icons/hicolor/64x64/apps/resona.png
 
 %changelog
+* Sun Dec 06 2026 Grinnazar <grinnazar@users.noreply.github.com> - 0.3.1-1
+- Add cross-platform single-instance lock & foreground activation IPC so relaunching Resona wakes and focuses the running tray/window instance cleanly
+- Cut first-song cold delay and track-switch playback latency (~55x faster) via base.js cipher slicer fix, persistent warm boa_engine JS worker + disk cache, proactive startup/next-track prefetching, progressive chunk-0 streaming, and warm audio output reuse
+- Add optional UI Scale setting (85%-150%, presets 90%-150%, Ctrl++ / Ctrl+- / Ctrl+0 shortcuts) with high-scale layout polish
+
 * Fri Dec 04 2026 Grinnazar <grinnazar@users.noreply.github.com> - 0.3.0-1
 - Add Obsidian Studio Settings menu (Ctrl+,) with theme presets, audio quality selector, launch-at-login, autoplay radio, remembered volume, cache tools, and desktop integration controls
 - Add cross-platform system tray & minimize-to-tray background playback (Linux StatusNotifierItem via ksni; Windows native tray-icon) with live media menu and Ctrl+Q explicit exit
