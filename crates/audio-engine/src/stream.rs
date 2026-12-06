@@ -36,6 +36,9 @@ struct CacheState {
     user_agent: String,
     total_len: Option<u64>,
     header_pin: Option<Arc<Vec<u8>>>,
+    /// Progressively streamed prefix of chunk 0 while chunk 0's HTTP body is still downloading,
+    /// allowing Symphonia probe & initial AAC frame decode to start on the very first packets.
+    partial_chunk0: Vec<u8>,
     chunks: HashMap<u64, CachedChunk>,
     cached_bytes: usize,
     in_flight: HashSet<u64>,
@@ -59,9 +62,13 @@ impl CacheState {
     }
 
     fn insert_chunk(&mut self, chunk_idx: u64, data: Vec<u8>) -> usize {
-        if chunk_idx == 0 && self.header_pin.is_none() && !data.is_empty() {
-            let pin_len = data.len().min(HEADER_PIN_SIZE);
-            self.header_pin = Some(Arc::new(data[..pin_len].to_vec()));
+        if chunk_idx == 0 {
+            self.partial_chunk0.clear();
+            self.partial_chunk0.shrink_to_fit();
+            if self.header_pin.is_none() && !data.is_empty() {
+                let pin_len = data.len().min(HEADER_PIN_SIZE);
+                self.header_pin = Some(Arc::new(data[..pin_len].to_vec()));
+            }
         }
 
         let tick = self.next_tick();
@@ -176,6 +183,7 @@ impl ChunkedHttpSource {
                 user_agent: stream_info.user_agent,
                 total_len: stream_info.content_length,
                 header_pin: None,
+                partial_chunk0: Vec::new(),
                 chunks: HashMap::with_capacity(MAX_CACHED_CHUNKS),
                 cached_bytes: 0,
                 in_flight: HashSet::new(),
@@ -249,6 +257,72 @@ impl ChunkedHttpSource {
         let prev = self.shared.read_chunk_idx.swap(chunk_idx, Ordering::AcqRel);
         if prev != chunk_idx {
             self.shared.prefetch_notify.notify_one();
+        }
+    }
+
+    fn read_chunk0_progressive(&self, offset: usize, buf: &mut [u8]) -> io::Result<usize> {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+
+        loop {
+            if self.shared.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "audio stream cancelled",
+                ));
+            }
+
+            // 1. Pinned 64 KiB header fast-path.
+            if offset < HEADER_PIN_SIZE {
+                if let Some(hdr) = state.header_pin.as_ref() {
+                    if offset < hdr.len() {
+                        let avail = (hdr.len() - offset).min(buf.len());
+                        buf[..avail].copy_from_slice(&hdr[offset..offset + avail]);
+                        return Ok(avail);
+                    }
+                }
+            }
+
+            // 2. Complete chunk 0 in LRU cache.
+            if let Some(chunk) = state.get_chunk(0) {
+                if offset >= chunk.len() {
+                    return Ok(0);
+                }
+                let avail = (chunk.len() - offset).min(buf.len());
+                buf[..avail].copy_from_slice(&chunk[offset..offset + avail]);
+                return Ok(avail);
+            }
+
+            // 3. Progressive bytes already received for chunk 0 while HTTP body is still streaming!
+            if offset < state.partial_chunk0.len() {
+                let avail = (state.partial_chunk0.len() - offset).min(buf.len());
+                buf[..avail].copy_from_slice(&state.partial_chunk0[offset..offset + avail]);
+                return Ok(avail);
+            }
+
+            if let Some(total) = state.total_len {
+                if (offset as u64) >= total {
+                    return Ok(0);
+                }
+            }
+
+            if !state.in_flight.contains(&0) {
+                if let Some(err) = state.chunk_errors.remove(&0) {
+                    return Err(io::Error::other(err));
+                }
+
+                state.in_flight.insert(0);
+                let shared_clone = Arc::clone(&self.shared);
+                self.shared.rt_handle.spawn(async move {
+                    fetch_and_store_chunk(shared_clone, 0).await;
+                });
+            }
+
+            let (guard, _) = self
+                .shared
+                .condvar
+                .wait_timeout(state, Duration::from_millis(100))
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
         }
     }
 
@@ -346,6 +420,15 @@ impl Read for ChunkedHttpSource {
         let chunk_idx = self.pos / CHUNK_SIZE as u64;
         let offset_in_chunk = (self.pos % CHUNK_SIZE as u64) as usize;
         self.update_read_cursor(chunk_idx);
+
+        // Progressive startup path for chunk 0: return initial bytes as soon as the first TCP
+        // packets arrive instead of blocking until the entire 256 KiB chunk 0 finishes downloading.
+        if chunk_idx == 0 {
+            let n = self.read_chunk0_progressive(offset_in_chunk, buf)?;
+            self.pos += n as u64;
+            self.update_read_cursor(self.pos / CHUNK_SIZE as u64);
+            return Ok(n);
+        }
 
         let chunk = self.ensure_chunk(chunk_idx)?;
         if offset_in_chunk >= chunk.len() {
@@ -583,6 +666,73 @@ async fn fetch_chunk_with_refresh(
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_content_range_total);
 
+                if chunk_idx == 0 {
+                    // Stream chunk 0 progressively so Symphonia can probe headers and decode the
+                    // first audio packets as soon as the first bytes arrive off the socket.
+                    if let Some(total) = discovered_total {
+                        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.total_len = Some(total);
+                        state.partial_chunk0.clear();
+                    } else {
+                        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.partial_chunk0.clear();
+                    }
+
+                    let mut resp = response;
+                    let mut bytes = Vec::with_capacity(CHUNK_SIZE);
+                    let mut body_err: Option<reqwest::Error> = None;
+
+                    loop {
+                        let next_piece = tokio::select! {
+                            biased;
+                            _ = shared.cancel_notify.notified() => {
+                                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                                state.partial_chunk0.clear();
+                                return Err("stream cancelled".to_string());
+                            }
+                            piece = resp.chunk() => piece,
+                        };
+                        match next_piece {
+                            Ok(Some(piece)) => {
+                                if !piece.is_empty() {
+                                    bytes.extend_from_slice(&piece);
+                                    let mut state =
+                                        shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    state.partial_chunk0.extend_from_slice(&piece);
+                                    let partial_len = state.partial_chunk0.len();
+                                    let cur_cached = state.cached_bytes.max(partial_len);
+                                    shared.buffered_bytes.store(cur_cached, Ordering::Relaxed);
+                                    drop(state);
+                                    shared.condvar.notify_all();
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                body_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(err) = body_err {
+                        {
+                            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.partial_chunk0.clear();
+                        }
+                        if transient_retries < MAX_TRANSIENT_RETRIES && !shared.is_cancelled() {
+                            transient_retries += 1;
+                            tokio::time::sleep(Duration::from_millis(
+                                150 * transient_retries as u64,
+                            ))
+                            .await;
+                            continue;
+                        }
+                        return Err(format!("HTTP body read failed: {err}"));
+                    }
+
+                    return Ok((bytes, discovered_total));
+                }
+
                 let bytes = match response.bytes().await {
                     Ok(b) => b.to_vec(),
                     Err(err) => {
@@ -707,8 +857,10 @@ pub(crate) fn parse_content_range_total(header_val: &str) -> Option<u64> {
 /// Builds a tuned `reqwest::Client` for `googlevideo.com` range requests.
 pub fn build_stream_http_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(4)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
@@ -1151,5 +1303,103 @@ mod tests {
         assert_eq!(decoded_samples, total_frames * 2);
         assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
         assert!(buffered.load(Ordering::Relaxed) > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn progressive_chunk0_serves_initial_bytes_before_full_chunk_completes() {
+        // Server immediately sends the first 16 KiB of chunk 0, then pauses 350ms before
+        // sending the remaining 240 KiB. Progressive startup must unblock initial Read
+        // immediately (< 200ms) instead of waiting for the full 256 KiB chunk 0.
+        let payload = Arc::new(build_deterministic_payload(CHUNK_SIZE));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let payload_srv = Arc::clone(&payload);
+        let srv_handle = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let data = Arc::clone(&payload_srv);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 512];
+                    loop {
+                        let Ok(n) = socket.read(&mut tmp).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let total = data.len();
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{total}\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n",
+                        total - 1
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&data[..16_384]).await;
+                    let _ = socket.flush().await;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    let _ = socket.write_all(&data[16_384..]).await;
+                });
+            }
+        });
+
+        let resolver: Arc<dyn StreamResolver> = Arc::new(MockResolver {
+            refreshed_url: format!("http://{addr}/fresh"),
+            refreshed_ua: "UA".into(),
+            content_length: CHUNK_SIZE as u64,
+            refresh_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let info = AudioStreamInfo {
+            url: format!("http://{addr}/slow_chunk0"),
+            user_agent: "UA".into(),
+            mime_type: "audio/mp4".into(),
+            itag: 140,
+            content_length: Some(CHUNK_SIZE as u64),
+            duration_ms: Some(10_000),
+            bitrate: Some(128_000),
+            init_range: Some((0, 740)),
+            index_range: Some((741, 1400)),
+            client_name: "WEB_REMIX".into(),
+        };
+
+        let buffered = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut source = ChunkedHttpSource::new(
+            Handle::current(),
+            build_stream_http_client(),
+            resolver,
+            "vid_prog".into(),
+            info,
+            buffered,
+            cancelled,
+        );
+
+        let payload_check = Arc::clone(&payload);
+        let (first_read_elapsed, full_bytes) = tokio::task::spawn_blocking(move || {
+            let t0 = std::time::Instant::now();
+            let mut first_buf = vec![0u8; 4096];
+            source.read_exact(&mut first_buf).expect("progressive first read");
+            let first_elapsed = t0.elapsed();
+            assert_eq!(first_buf, payload_check[..4096]);
+
+            let mut rest = Vec::new();
+            source.read_to_end(&mut rest).expect("read remaining chunk 0");
+            let mut combined = first_buf;
+            combined.extend_from_slice(&rest);
+            assert!(source.has_pinned_header());
+            (first_elapsed, combined)
+        })
+        .await
+        .expect("blocking progressive read");
+
+        srv_handle.abort();
+        assert!(
+            first_read_elapsed < Duration::from_millis(250),
+            "first read should unblock before the 350ms slow tail, took {:?}",
+            first_read_elapsed
+        );
+        assert_eq!(full_bytes, *payload);
     }
 }

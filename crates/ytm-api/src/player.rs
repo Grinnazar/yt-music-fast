@@ -1,7 +1,9 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
-use tracing::{debug, warn};
+use tokio::sync::Notify;
+use tracing::{debug, info, warn};
 use url::Url;
 use ytm_core::{AudioQuality, AudioStreamInfo, LikeStatus, NextQueue, Track, YtmError};
 
@@ -195,7 +197,100 @@ fn extract_player_overlay_like_status(val: &Value) -> Option<LikeStatus> {
     None
 }
 
-/// Resolves a playable audio stream URL with in-memory caching.
+/// Strategy order for InnerTube `/player` stream resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlayerStrategy {
+    WebRemixAuth,
+    TvHtml5Auth,
+    WebCreatorAuth,
+    VisionOs,
+    Ios,
+    AndroidVr,
+    WebRemixGuest,
+}
+
+impl PlayerStrategy {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::WebRemixAuth => "WEB_REMIX(auth)",
+            Self::TvHtml5Auth => "TVHTML5(auth)",
+            Self::WebCreatorAuth => "WEB_CREATOR(auth)",
+            Self::VisionOs => "VISIONOS",
+            Self::Ios => "IOS",
+            Self::AndroidVr => "ANDROID_VR",
+            Self::WebRemixGuest => "WEB_REMIX(guest)",
+        }
+    }
+}
+
+/// Computes the ordered list of `/player` client strategies, promoting any remembered working
+/// strategy to index 0 while preserving the relative fallback order of all remaining strategies.
+pub(crate) fn ordered_strategies(
+    authenticated: bool,
+    preferred: Option<&str>,
+) -> Vec<PlayerStrategy> {
+    let mut base = if authenticated {
+        vec![
+            PlayerStrategy::WebRemixAuth,
+            PlayerStrategy::TvHtml5Auth,
+            PlayerStrategy::WebCreatorAuth,
+            PlayerStrategy::VisionOs,
+            PlayerStrategy::Ios,
+            PlayerStrategy::AndroidVr,
+        ]
+    } else {
+        vec![
+            PlayerStrategy::VisionOs,
+            PlayerStrategy::Ios,
+            PlayerStrategy::AndroidVr,
+            PlayerStrategy::WebRemixGuest,
+        ]
+    };
+
+    if let Some(pref) = preferred {
+        if let Some(pos) = base.iter().position(|s| s.key() == pref) {
+            if pos > 0 {
+                let winner = base.remove(pos);
+                base.insert(0, winner);
+            }
+        }
+    }
+    base
+}
+
+#[derive(Debug, Default)]
+struct ResolveStageTimings {
+    cipher_ms: u64,
+    player_api_ms: u64,
+    decipher_ms: u64,
+    probe_ms: u64,
+}
+
+struct InFlightResolveGuard<'a> {
+    client: &'a InnerClient,
+    cache_key: String,
+    notify: Arc<Notify>,
+}
+
+impl Drop for InFlightResolveGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .client
+            .in_flight_resolves
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&self.cache_key) {
+            if Arc::ptr_eq(existing, &self.notify) {
+                map.remove(&self.cache_key);
+            }
+        }
+        drop(map);
+        self.notify.notify_waiters();
+    }
+}
+
+/// Resolves a playable audio stream URL with in-memory caching, in-flight deduplication,
+/// and client strategy memory.
 ///
 /// - When signed in: uses authenticated web-family clients (`WEB_REMIX` -> `TVHTML5` -> `WEB_CREATOR`)
 ///   with `signatureTimestamp` + pure-Rust `base.js` cipher/`n`-parameter resolution (unlocking
@@ -203,232 +298,269 @@ fn extract_player_overlay_like_status(val: &Value) -> Option<LikeStatus> {
 ///   to native clients (`VISIONOS` -> `IOS` -> `ANDROID_VR`) if needed.
 /// - When in guest mode: tries native unciphered clients (`VISIONOS` -> `IOS` -> `ANDROID_VR`) first,
 ///   then falls back to guest `WEB_REMIX` with mandatory mid-file Range verification.
+/// - Remembers the last working strategy per auth mode so track switches skip failing clients.
 pub async fn resolve_audio_stream(
     client: &InnerClient,
     video_id: &str,
     force_refresh: bool,
 ) -> Result<AudioStreamInfo, YtmError> {
+    let total_t0 = Instant::now();
     let quality = client.audio_quality();
     let cache_key = format!("{video_id}:{}", quality.to_u8());
 
+    let mut _in_flight_guard: Option<InFlightResolveGuard<'_>> = None;
+
     if !force_refresh {
-        let cache = client.stream_cache.read().await;
-        if let Some(entry) = cache.get(&cache_key) {
-            if Instant::now() < entry.expires_at {
-                debug!(
+        if let Some(hit) = lookup_cached_stream(client, &cache_key).await {
+            info!(
+                video_id,
+                ?quality,
+                client = %hit.client_name,
+                itag = hit.itag,
+                cache_hit = true,
+                dedup_hit = false,
+                total_ms = total_t0.elapsed().as_millis() as u64,
+                "resolved audio stream"
+            );
+            return Ok(hit);
+        }
+
+        // In-flight deduplication: if a background prefetch (or concurrent caller) is already
+        // resolving this exact `(video_id, quality)`, wait for it rather than firing a duplicate
+        // `/player` request. RAII `InFlightResolveGuard` guarantees waiters wake even on abort.
+        loop {
+            let maybe_waiter = {
+                let mut map = client
+                    .in_flight_resolves
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = map.get(&cache_key) {
+                    Some(Arc::clone(existing))
+                } else {
+                    let notify = Arc::new(Notify::new());
+                    map.insert(cache_key.clone(), Arc::clone(&notify));
+                    _in_flight_guard = Some(InFlightResolveGuard {
+                        client,
+                        cache_key: cache_key.clone(),
+                        notify,
+                    });
+                    None
+                }
+            };
+
+            if let Some(waiter) = maybe_waiter {
+                // Subscribe before re-checking cache to avoid any missed wakeup window.
+                let notified = waiter.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(hit) = lookup_cached_stream(client, &cache_key).await {
+                    info!(
+                        video_id,
+                        ?quality,
+                        client = %hit.client_name,
+                        itag = hit.itag,
+                        cache_hit = true,
+                        dedup_hit = true,
+                        total_ms = total_t0.elapsed().as_millis() as u64,
+                        "resolved audio stream"
+                    );
+                    return Ok(hit);
+                }
+                notified.await;
+                if let Some(hit) = lookup_cached_stream(client, &cache_key).await {
+                    info!(
+                        video_id,
+                        ?quality,
+                        client = %hit.client_name,
+                        itag = hit.itag,
+                        cache_hit = false,
+                        dedup_hit = true,
+                        total_ms = total_t0.elapsed().as_millis() as u64,
+                        "resolved audio stream"
+                    );
+                    return Ok(hit);
+                }
+                // Previous in-flight attempt failed or was cancelled; loop to claim and retry.
+                continue;
+            }
+
+            // Re-check cache after claiming the slot in case a previous resolve just populated it.
+            if let Some(hit) = lookup_cached_stream(client, &cache_key).await {
+                info!(
                     video_id,
                     ?quality,
-                    client = %entry.info.client_name,
-                    "stream cache hit"
+                    client = %hit.client_name,
+                    itag = hit.itag,
+                    cache_hit = true,
+                    dedup_hit = true,
+                    total_ms = total_t0.elapsed().as_millis() as u64,
+                    "resolved audio stream"
                 );
-                return Ok(entry.info.clone());
+                return Ok(hit);
             }
+            break;
         }
     }
 
+    resolve_audio_stream_uncached(client, video_id, &cache_key, force_refresh, quality, total_t0)
+        .await
+}
+
+async fn lookup_cached_stream(client: &InnerClient, cache_key: &str) -> Option<AudioStreamInfo> {
+    let cache = client.stream_cache.read().await;
+    cache
+        .get(cache_key)
+        .filter(|entry| Instant::now() < entry.expires_at)
+        .map(|entry| entry.info.clone())
+}
+
+async fn resolve_audio_stream_uncached(
+    client: &InnerClient,
+    video_id: &str,
+    cache_key: &str,
+    force_refresh: bool,
+    quality: AudioQuality,
+    total_t0: Instant,
+) -> Result<AudioStreamInfo, YtmError> {
     let session = client.session.read().await.clone();
+    let authenticated = session.is_some();
+    let preferred = client.preferred_player_client(authenticated).await;
+    let strategies = ordered_strategies(authenticated, preferred.as_deref());
+
     let mut errors = Vec::new();
     let mut saw_login_required = false;
+    let mut vd_current: Option<String> = None;
 
-    if let Some(ref sess) = session {
-        let auth_web_clients: [(&str, &str, &WebRemixClientConfig); 3] = [
-            (YTM_API_BASE, YTM_ORIGIN, &client.clients.web_remix),
-            (YT_API_BASE, YT_ORIGIN, &client.clients.tvhtml5),
-            (YT_API_BASE, YT_ORIGIN, &client.clients.web_creator),
-        ];
+    for strategy in strategies {
+        let outcome: Result<(AudioStreamInfo, ResolveStageTimings), YtmError> = match strategy {
+            PlayerStrategy::WebRemixAuth => {
+                try_web_player_client(
+                    client,
+                    video_id,
+                    YTM_API_BASE,
+                    YTM_ORIGIN,
+                    &client.clients.web_remix,
+                    session.as_ref(),
+                    force_refresh,
+                    quality,
+                )
+                .await
+            }
+            PlayerStrategy::TvHtml5Auth => {
+                try_web_player_client(
+                    client,
+                    video_id,
+                    YT_API_BASE,
+                    YT_ORIGIN,
+                    &client.clients.tvhtml5,
+                    session.as_ref(),
+                    force_refresh,
+                    quality,
+                )
+                .await
+            }
+            PlayerStrategy::WebCreatorAuth => {
+                try_web_player_client(
+                    client,
+                    video_id,
+                    YT_API_BASE,
+                    YT_ORIGIN,
+                    &client.clients.web_creator,
+                    session.as_ref(),
+                    force_refresh,
+                    quality,
+                )
+                .await
+            }
+            PlayerStrategy::VisionOs => {
+                try_visionos_with_retries(
+                    client,
+                    video_id,
+                    authenticated,
+                    force_refresh,
+                    quality,
+                    &mut vd_current,
+                    &mut saw_login_required,
+                    &mut errors,
+                )
+                .await
+            }
+            PlayerStrategy::Ios => {
+                try_player_client(
+                    client,
+                    video_id,
+                    &client.clients.ios,
+                    vd_current.as_deref(),
+                    quality,
+                )
+                .await
+            }
+            PlayerStrategy::AndroidVr => {
+                try_player_client(
+                    client,
+                    video_id,
+                    &client.clients.android_vr,
+                    vd_current.as_deref(),
+                    quality,
+                )
+                .await
+            }
+            PlayerStrategy::WebRemixGuest => {
+                try_web_player_client(
+                    client,
+                    video_id,
+                    YTM_API_BASE,
+                    YTM_ORIGIN,
+                    &client.clients.web_remix,
+                    None,
+                    force_refresh,
+                    quality,
+                )
+                .await
+            }
+        };
 
-        for (base_url, origin, cfg) in auth_web_clients {
-            match try_web_player_client(
-                client,
-                video_id,
-                base_url,
-                origin,
-                cfg,
-                Some(sess),
-                force_refresh,
-                quality,
-            )
-            .await
-            {
-                Ok(info) => {
-                    cache_stream(client, &cache_key, &info).await;
-                    return Ok(info);
-                }
-                Err(err) => {
+        match outcome {
+            Ok((info, timings)) => {
+                client
+                    .set_preferred_player_client(authenticated, strategy.key())
+                    .await;
+                cache_stream(client, cache_key, &info).await;
+                info!(
+                    video_id,
+                    ?quality,
+                    client = %info.client_name,
+                    strategy = strategy.key(),
+                    itag = info.itag,
+                    cache_hit = false,
+                    dedup_hit = false,
+                    cipher_ms = timings.cipher_ms,
+                    player_api_ms = timings.player_api_ms,
+                    decipher_ms = timings.decipher_ms,
+                    probe_ms = timings.probe_ms,
+                    total_ms = total_t0.elapsed().as_millis() as u64,
+                    "resolved audio stream"
+                );
+                return Ok(info);
+            }
+            Err(err) => {
+                // If our remembered preferred strategy failed, clear it so future tracks don't keep trying it first.
+                client
+                    .clear_preferred_player_client(authenticated, strategy.key())
+                    .await;
+                if strategy != PlayerStrategy::VisionOs {
                     let msg = err.to_string();
                     if is_login_required_msg(&msg) {
                         saw_login_required = true;
                     }
                     warn!(
                         video_id,
-                        client = %cfg.client_name,
+                        client = strategy.key(),
                         error = %err,
-                        "authenticated web player attempt failed"
+                        "player strategy attempt failed"
                     );
-                    errors.push(format!("{}(auth): {err}", cfg.client_name));
+                    errors.push(format!("{}: {err}", strategy.key()));
                 }
-            }
-        }
-    }
-
-    // Native unauthenticated clients (`VISIONOS` -> `IOS` -> `ANDROID_VR`).
-    // Primary in guest mode; emergency fallback when signed in.
-    let visionos_attempts: u8 = if session.is_some() { 1 } else { 3 };
-    let mut vd_current: Option<String> = None;
-    for attempt in 0..visionos_attempts {
-        let must_refresh_vd = attempt > 0 || force_refresh;
-        let vd = match client.get_visitor_data(must_refresh_vd).await {
-            Ok(v) => {
-                vd_current = Some(v.clone());
-                Some(v)
-            }
-            Err(err) => {
-                warn!(video_id, attempt, error = %err, "visitorData fetch failed");
-                vd_current.clone()
-            }
-        };
-
-        match try_player_client(
-            client,
-            video_id,
-            &client.clients.visionos,
-            vd.as_deref(),
-            quality,
-        )
-        .await
-        {
-            Ok(info) => {
-                let needs_probe = match vd.as_deref() {
-                    Some(v) => !client.is_visitor_data_verified(v).await,
-                    None => true,
-                };
-                if needs_probe {
-                    match probe_mid_range_byte(client, &info).await {
-                        Ok(true) => {
-                            if let Some(ref v) = vd {
-                                client.mark_visitor_data_verified(v).await;
-                            }
-                            cache_stream(client, &cache_key, &info).await;
-                            return Ok(info);
-                        }
-                        Ok(false) => {
-                            warn!(
-                                video_id,
-                                attempt,
-                                "VISIONOS visitorData hit mid-file 403/410 bucket; minting fresh visitorData"
-                            );
-                            errors.push(format!(
-                                "VISIONOS(attempt {}): mid-range HTTP 403/410",
-                                attempt + 1
-                            ));
-                            continue;
-                        }
-                        Err(err) => {
-                            // Transient network error on probe; still return resolved URL rather than failing.
-                            debug!(video_id, error = %err, "mid-range probe skipped due to network error");
-                            cache_stream(client, &cache_key, &info).await;
-                            return Ok(info);
-                        }
-                    }
-                } else {
-                    cache_stream(client, &cache_key, &info).await;
-                    return Ok(info);
-                }
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                if is_login_required_msg(&msg) {
-                    saw_login_required = true;
-                }
-                warn!(
-                    video_id,
-                    attempt,
-                    client = "VISIONOS",
-                    error = %err,
-                    "VISIONOS player attempt failed"
-                );
-                errors.push(format!("VISIONOS(attempt {}): {err}", attempt + 1));
-                // If YouTube returned LOGIN_REQUIRED on this IP, retrying visitorData won't help.
-                if is_login_required_msg(&msg) {
-                    break;
-                }
-            }
-        }
-    }
-
-    // Fallback: IOS (5).
-    match try_player_client(
-        client,
-        video_id,
-        &client.clients.ios,
-        vd_current.as_deref(),
-        quality,
-    )
-    .await
-    {
-        Ok(info) => {
-            cache_stream(client, &cache_key, &info).await;
-            return Ok(info);
-        }
-        Err(err) => {
-            let msg = err.to_string();
-            if is_login_required_msg(&msg) {
-                saw_login_required = true;
-            }
-            warn!(video_id, client = "IOS", error = %err, "IOS fallback failed");
-            errors.push(format!("IOS: {err}"));
-        }
-    }
-
-    // Fallback: ANDROID_VR (28).
-    match try_player_client(
-        client,
-        video_id,
-        &client.clients.android_vr,
-        vd_current.as_deref(),
-        quality,
-    )
-    .await
-    {
-        Ok(info) => {
-            cache_stream(client, &cache_key, &info).await;
-            return Ok(info);
-        }
-        Err(err) => {
-            let msg = err.to_string();
-            if is_login_required_msg(&msg) {
-                saw_login_required = true;
-            }
-            warn!(video_id, client = "ANDROID_VR", error = %err, "ANDROID_VR fallback failed");
-            errors.push(format!("ANDROID_VR: {err}"));
-        }
-    }
-
-    // Guest-mode web fallback: try WEB_REMIX with mandatory mid-range probe.
-    if session.is_none() {
-        match try_web_player_client(
-            client,
-            video_id,
-            YTM_API_BASE,
-            YTM_ORIGIN,
-            &client.clients.web_remix,
-            None,
-            force_refresh,
-            quality,
-        )
-        .await
-        {
-            Ok(info) => {
-                cache_stream(client, &cache_key, &info).await;
-                return Ok(info);
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                if is_login_required_msg(&msg) {
-                    saw_login_required = true;
-                }
-                warn!(video_id, client = "WEB_REMIX(guest)", error = %err, "guest WEB_REMIX fallback failed");
-                errors.push(format!("WEB_REMIX(guest): {err}"));
             }
         }
     }
@@ -458,6 +590,107 @@ pub async fn resolve_audio_stream(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn try_visionos_with_retries(
+    client: &InnerClient,
+    video_id: &str,
+    authenticated: bool,
+    force_refresh: bool,
+    quality: AudioQuality,
+    vd_current: &mut Option<String>,
+    saw_login_required: &mut bool,
+    errors: &mut Vec<String>,
+) -> Result<(AudioStreamInfo, ResolveStageTimings), YtmError> {
+    let visionos_attempts: u8 = if authenticated { 1 } else { 3 };
+    let mut last_err: Option<YtmError> = None;
+
+    for attempt in 0..visionos_attempts {
+        let must_refresh_vd = attempt > 0 || force_refresh;
+        let vd = match client.get_visitor_data(must_refresh_vd).await {
+            Ok(v) => {
+                *vd_current = Some(v.clone());
+                Some(v)
+            }
+            Err(err) => {
+                warn!(video_id, attempt, error = %err, "visitorData fetch failed");
+                vd_current.clone()
+            }
+        };
+
+        match try_player_client(
+            client,
+            video_id,
+            &client.clients.visionos,
+            vd.as_deref(),
+            quality,
+        )
+        .await
+        {
+            Ok((info, mut timings)) => {
+                let needs_probe = match vd.as_deref() {
+                    Some(v) => !client.is_visitor_data_verified(v).await,
+                    None => true,
+                };
+                if needs_probe {
+                    let probe_t0 = Instant::now();
+                    let probe_res = probe_mid_range_byte(client, &info).await;
+                    timings.probe_ms += probe_t0.elapsed().as_millis() as u64;
+                    match probe_res {
+                        Ok(true) => {
+                            if let Some(ref v) = vd {
+                                client.mark_visitor_data_verified(v).await;
+                            }
+                            return Ok((info, timings));
+                        }
+                        Ok(false) => {
+                            warn!(
+                                video_id,
+                                attempt,
+                                "VISIONOS visitorData hit mid-file 403/410 bucket; minting fresh visitorData"
+                            );
+                            errors.push(format!(
+                                "VISIONOS(attempt {}): mid-range HTTP 403/410",
+                                attempt + 1
+                            ));
+                            last_err = Some(YtmError::StreamUnavailable(
+                                "VISIONOS mid-range HTTP 403/410".into(),
+                            ));
+                            continue;
+                        }
+                        Err(err) => {
+                            debug!(video_id, error = %err, "mid-range probe skipped due to network error");
+                            return Ok((info, timings));
+                        }
+                    }
+                } else {
+                    return Ok((info, timings));
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if is_login_required_msg(&msg) {
+                    *saw_login_required = true;
+                }
+                warn!(
+                    video_id,
+                    attempt,
+                    client = "VISIONOS",
+                    error = %err,
+                    "VISIONOS player attempt failed"
+                );
+                errors.push(format!("VISIONOS(attempt {}): {err}", attempt + 1));
+                let is_login = is_login_required_msg(&msg);
+                last_err = Some(err);
+                if is_login {
+                    break;
+                }
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| YtmError::StreamUnavailable("VISIONOS attempts exhausted".into())))
+}
+
 fn is_login_required_msg(msg: &str) -> bool {
     msg.contains("LOGIN_REQUIRED")
         || msg.contains("Sign in to confirm")
@@ -475,10 +708,14 @@ async fn try_web_player_client(
     session: Option<&ytm_core::SessionData>,
     force_refresh: bool,
     quality: AudioQuality,
-) -> Result<AudioStreamInfo, YtmError> {
+) -> Result<(AudioStreamInfo, ResolveStageTimings), YtmError> {
     let mut cipher_refreshed = force_refresh;
+    let mut timings = ResolveStageTimings::default();
+
     for attempt in 0..2u8 {
+        let cipher_t0 = Instant::now();
         let player_cipher = client.get_player_cipher(cipher_refreshed).await?;
+        timings.cipher_ms += cipher_t0.elapsed().as_millis() as u64;
 
         let mut body = Map::new();
         body.insert("videoId".into(), json!(video_id));
@@ -493,6 +730,7 @@ async fn try_web_player_client(
             }),
         );
 
+        let api_t0 = Instant::now();
         let val = client
             .web_client_post(
                 base_url,
@@ -504,6 +742,7 @@ async fn try_web_player_client(
                 session.is_some(),
             )
             .await?;
+        timings.player_api_ms += api_t0.elapsed().as_millis() as u64;
 
         let candidate = select_best_audio_candidate(
             &val,
@@ -514,7 +753,10 @@ async fn try_web_player_client(
         )?;
 
         let final_url = if !candidate.cipher.s.is_empty() || url_has_n_param(&candidate.cipher.url) {
-            cipher::decipher_stream_url(&player_cipher, candidate.cipher).await?
+            let dec_t0 = Instant::now();
+            let resolved = cipher::decipher_stream_url(&player_cipher, candidate.cipher).await?;
+            timings.decipher_ms += dec_t0.elapsed().as_millis() as u64;
+            resolved
         } else {
             candidate.cipher.url
         };
@@ -537,15 +779,19 @@ async fn try_web_player_client(
             || !client.is_web_client_verified(&cfg.client_name).await;
 
         if !needs_probe {
-            return Ok(info);
+            return Ok((info, timings));
         }
 
-        match probe_mid_range_byte(client, &info).await {
+        let probe_t0 = Instant::now();
+        let probe_res = probe_mid_range_byte(client, &info).await;
+        timings.probe_ms += probe_t0.elapsed().as_millis() as u64;
+
+        match probe_res {
             Ok(true) => {
                 if session.is_some() {
                     client.mark_web_client_verified(&cfg.client_name).await;
                 }
-                return Ok(info);
+                return Ok((info, timings));
             }
             Ok(false) => {
                 client.clear_web_client_verified(&cfg.client_name).await;
@@ -565,7 +811,7 @@ async fn try_web_player_client(
             }
             Err(err) => {
                 debug!(video_id, client = %cfg.client_name, error = %err, "mid-range probe skipped due to network error");
-                return Ok(info);
+                return Ok((info, timings));
             }
         }
     }
@@ -594,6 +840,7 @@ async fn probe_mid_range_byte(
     let resp = client
         .http
         .get(&info.url)
+        .timeout(Duration::from_secs(5))
         .header(reqwest::header::USER_AGENT, &info.user_agent)
         .header(reqwest::header::RANGE, format!("bytes={mid}-{mid}"))
         .send()
@@ -608,18 +855,27 @@ async fn try_player_client(
     profile: &PlayerClientProfile,
     visitor_data: Option<&str>,
     quality: AudioQuality,
-) -> Result<AudioStreamInfo, YtmError> {
+) -> Result<(AudioStreamInfo, ResolveStageTimings), YtmError> {
     let mut body = Map::new();
     body.insert("videoId".into(), json!(video_id));
     body.insert("contentCheckOk".into(), json!(true));
     body.insert("racyCheckOk".into(), json!(true));
 
     // Never send web cookies, Origin, or Referer to non-web `/player`.
+    let api_t0 = Instant::now();
     let val = client
         .native_client_post(YT_API_BASE, "player", profile, visitor_data, body)
         .await?;
+    let player_api_ms = api_t0.elapsed().as_millis() as u64;
 
-    select_best_audio_stream_with_quality(&val, profile, quality)
+    let info = select_best_audio_stream_with_quality(&val, profile, quality)?;
+    Ok((
+        info,
+        ResolveStageTimings {
+            player_api_ms,
+            ..Default::default()
+        },
+    ))
 }
 
 struct AudioStreamCandidate {
@@ -1118,5 +1374,72 @@ mod tests {
         ));
         assert!(is_login_required_msg("authentication required: HTTP 401"));
         assert!(!is_login_required_msg("network error: connection reset"));
+    }
+
+    #[test]
+    fn ordered_strategies_promotes_remembered_client_and_preserves_fallback_order() {
+        // Default authenticated order: WEB_REMIX -> TVHTML5 -> WEB_CREATOR -> VISIONOS -> IOS -> ANDROID_VR
+        let auth_default = ordered_strategies(true, None);
+        assert_eq!(auth_default[0], PlayerStrategy::WebRemixAuth);
+        assert_eq!(auth_default[1], PlayerStrategy::TvHtml5Auth);
+        assert_eq!(auth_default[2], PlayerStrategy::WebCreatorAuth);
+
+        // Remembering TVHTML5 promotes it to index 0 without losing any fallback.
+        let auth_tv = ordered_strategies(true, Some("TVHTML5(auth)"));
+        assert_eq!(auth_tv[0], PlayerStrategy::TvHtml5Auth);
+        assert_eq!(auth_tv[1], PlayerStrategy::WebRemixAuth);
+        assert_eq!(auth_tv[2], PlayerStrategy::WebCreatorAuth);
+        assert_eq!(auth_tv.len(), auth_default.len());
+
+        // Default guest order: VISIONOS -> IOS -> ANDROID_VR -> WEB_REMIX(guest)
+        let guest_default = ordered_strategies(false, None);
+        assert_eq!(guest_default[0], PlayerStrategy::VisionOs);
+        assert_eq!(guest_default[1], PlayerStrategy::Ios);
+
+        // Remembering ANDROID_VR in guest mode promotes it to index 0.
+        let guest_vr = ordered_strategies(false, Some("ANDROID_VR"));
+        assert_eq!(guest_vr[0], PlayerStrategy::AndroidVr);
+        assert_eq!(guest_vr[1], PlayerStrategy::VisionOs);
+        assert_eq!(guest_vr[2], PlayerStrategy::Ios);
+        assert_eq!(guest_vr[3], PlayerStrategy::WebRemixGuest);
+
+        // Unknown or wrong-mode preference leaves default order untouched.
+        assert_eq!(ordered_strategies(false, Some("TVHTML5(auth)")), guest_default);
+        assert_eq!(ordered_strategies(true, Some("NONEXISTENT")), auth_default);
+    }
+
+    #[tokio::test]
+    async fn in_flight_resolve_guard_wakes_waiters_and_cleans_up_on_drop() {
+        let client = InnerClient::new().expect("client");
+        let cache_key = "vid_dedup:0".to_string();
+        let notify = Arc::new(Notify::new());
+        {
+            let mut map = client.in_flight_resolves.lock().unwrap();
+            map.insert(cache_key.clone(), Arc::clone(&notify));
+        }
+
+        let guard = InFlightResolveGuard {
+            client: &client,
+            cache_key: cache_key.clone(),
+            notify: Arc::clone(&notify),
+        };
+
+        let waiter = tokio::spawn({
+            let notify = Arc::clone(&notify);
+            async move {
+                notify.notified().await;
+                true
+            }
+        });
+        tokio::task::yield_now().await;
+
+        // Dropping the guard (including on task abort) must remove the map entry and wake waiters.
+        drop(guard);
+        let woke = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter should wake immediately")
+            .expect("waiter task ok");
+        assert!(woke);
+        assert!(client.in_flight_resolves.lock().unwrap().is_empty());
     }
 }

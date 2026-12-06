@@ -1,14 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tokio::sync::{Mutex as AsyncMutex, RwLock};
-use tracing::{debug, warn};
+use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock};
+use tracing::{debug, info, warn};
 use ytm_core::{AudioQuality, AudioStreamInfo, SessionData, YtmError};
 
 use crate::auth::{self, YTM_ORIGIN};
@@ -246,15 +246,19 @@ pub struct InnerClient {
     pub session: RwLock<Option<SessionData>>,
     pub visitor_data: RwLock<Option<CachedVisitorData>>,
     pub stream_cache: RwLock<HashMap<String, CachedStream>>,
+    pub in_flight_resolves: StdMutex<HashMap<String, Arc<Notify>>>,
     pub player_cipher: RwLock<Option<PlayerCipher>>,
     pub player_cipher_fetch_lock: AsyncMutex<()>,
     pub verified_web_clients: RwLock<HashSet<String>>,
+    pub preferred_auth_client: RwLock<Option<String>>,
+    pub preferred_guest_client: RwLock<Option<String>>,
 }
 
 impl InnerClient {
     pub fn new() -> Result<Arc<Self>, YtmError> {
         let http = reqwest::Client::builder()
             .gzip(true)
+            .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
             .pool_idle_timeout(Duration::from_secs(90))
@@ -270,9 +274,12 @@ impl InnerClient {
             session: RwLock::new(None),
             visitor_data: RwLock::new(None),
             stream_cache: RwLock::new(HashMap::new()),
+            in_flight_resolves: StdMutex::new(HashMap::new()),
             player_cipher: RwLock::new(None),
             player_cipher_fetch_lock: AsyncMutex::new(()),
             verified_web_clients: RwLock::new(HashSet::new()),
+            preferred_auth_client: RwLock::new(None),
+            preferred_guest_client: RwLock::new(None),
         }))
     }
 
@@ -286,14 +293,44 @@ impl InnerClient {
         self.audio_quality.store(quality.to_u8(), Ordering::Relaxed);
     }
 
-    /// Clears cached stream URLs and web-client verification flags when the active session changes.
+    /// Clears cached stream URLs, strategy preferences, and web-client verification flags when the active session changes.
     pub async fn invalidate_session_caches(&self) {
         self.stream_cache.write().await.clear();
         self.verified_web_clients.write().await.clear();
+        *self.preferred_auth_client.write().await = None;
+        *self.preferred_guest_client.write().await = None;
+    }
+
+    pub async fn preferred_player_client(&self, authenticated: bool) -> Option<String> {
+        if authenticated {
+            self.preferred_auth_client.read().await.clone()
+        } else {
+            self.preferred_guest_client.read().await.clone()
+        }
+    }
+
+    pub async fn set_preferred_player_client(&self, authenticated: bool, client_name: &str) {
+        if authenticated {
+            *self.preferred_auth_client.write().await = Some(client_name.to_string());
+        } else {
+            *self.preferred_guest_client.write().await = Some(client_name.to_string());
+        }
+    }
+
+    pub async fn clear_preferred_player_client(&self, authenticated: bool, client_name: &str) {
+        let lock = if authenticated {
+            &self.preferred_auth_client
+        } else {
+            &self.preferred_guest_client
+        };
+        let mut guard = lock.write().await;
+        if guard.as_deref() == Some(client_name) {
+            *guard = None;
+        }
     }
 
     /// Returns a cached YouTube web player cipher (`base.js` slice + `signatureTimestamp`),
-    /// fetching and preparing a fresh one when missing, expired, or force-refreshed.
+    /// checking memory cache first, then disk cache, and finally downloading/preparing fresh `base.js`.
     pub async fn get_player_cipher(&self, force_refresh: bool) -> Result<PlayerCipher, YtmError> {
         {
             let guard = self.player_cipher.read().await;
@@ -311,8 +348,8 @@ impl InnerClient {
         }
 
         let _fetch_guard = self.player_cipher_fetch_lock.lock().await;
-        // Double-check after acquiring lock so concurrent loads share a single `base.js` download.
-        {
+        // Double-check after acquiring lock so concurrent loads share a single load/download.
+        let existing = {
             let guard = self.player_cipher.read().await;
             if let Some(ref cached) = *guard {
                 let age = cached.fetched_at.elapsed();
@@ -325,12 +362,76 @@ impl InnerClient {
                     return Ok(cached.clone());
                 }
             }
+            guard.clone()
+        };
+
+        // Fast disk-cache hit on cold start (skips 3 MB base.js download & regex slicing!).
+        if !force_refresh && existing.is_none() {
+            if let Some(disk_cipher) = cipher::load_disk_cached_cipher().await {
+                let mut guard = self.player_cipher.write().await;
+                *guard = Some(disk_cipher.clone());
+                return Ok(disk_cipher);
+            }
         }
 
-        let fetched = cipher::fetch_player_cipher(&self.http).await?;
+        let fetched =
+            cipher::fetch_player_cipher_with_existing(&self.http, existing.as_ref()).await?;
         let mut guard = self.player_cipher.write().await;
         *guard = Some(fetched.clone());
         Ok(fetched)
+    }
+
+    /// Proactively warms playback dependencies in the background at app startup:
+    /// 1. Loads any fresh disk-cached cipher slice immediately into memory & warm JS runtime (~15ms).
+    /// 2. Checks `iframe_api` (~1 KiB) in the background; downloads `base.js` only if missing or rotated.
+    /// 3. Pre-warms `visitorData` if no saved authenticated session exists.
+    pub async fn warmup_playback(&self) {
+        let t0 = Instant::now();
+        // Step 1: Load disk cache immediately (zero network) so instant clicks after launch are fast.
+        let disk_loaded = {
+            let has_mem = self.player_cipher.read().await.is_some();
+            if has_mem {
+                None
+            } else if let Some(disk) = cipher::load_disk_cached_cipher().await {
+                let mut guard = self.player_cipher.write().await;
+                if guard.is_none() {
+                    *guard = Some(disk.clone());
+                }
+                Some(disk)
+            } else {
+                None
+            }
+        };
+
+        // Step 2: Check `iframe_api` (and download base.js only if rotated or cache missed).
+        let cipher_res = {
+            let _fetch_guard = self.player_cipher_fetch_lock.lock().await;
+            let current = self.player_cipher.read().await.clone().or(disk_loaded);
+            match cipher::fetch_player_cipher_with_existing(&self.http, current.as_ref()).await {
+                Ok(fresh) => {
+                    let mut guard = self.player_cipher.write().await;
+                    *guard = Some(fresh);
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        };
+
+        if let Err(err) = cipher_res {
+            debug!(error = %err, "background player cipher warmup failed (will retry on play)");
+        }
+
+        // Step 3: If running unauthenticated (no session loaded), warm visitorData as well.
+        if self.session.read().await.is_none() {
+            if let Err(err) = self.get_visitor_data(false).await {
+                debug!(error = %err, "background visitorData warmup failed");
+            }
+        }
+
+        info!(
+            warmup_ms = t0.elapsed().as_millis() as u64,
+            "background playback warmup completed"
+        );
     }
 
     pub async fn is_web_client_verified(&self, client_name: &str) -> bool {

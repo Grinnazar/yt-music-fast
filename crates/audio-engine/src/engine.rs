@@ -166,6 +166,43 @@ impl QueueState {
         }
     }
 
+    /// Non-mutating peek of the upcoming track to proactively prefetch its stream URL.
+    ///
+    /// Returns `None` when there is no distinct next track (e.g. end of queue with `RepeatMode::Off`
+    /// or `RepeatMode::One` repeating the current track).
+    pub fn peek_next_track(&self) -> Option<Track> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let current_vid = self.current_track().map(|t| t.video_id.as_str());
+
+        let candidate = if self.shuffle {
+            if self.shuffle_order.len() != self.queue.len() {
+                None
+            } else if self.current_index.is_none() {
+                self.shuffle_order.first().and_then(|&i| self.queue.get(i))
+            } else if self.shuffle_pos + 1 < self.shuffle_order.len() {
+                let idx = self.shuffle_order[self.shuffle_pos + 1];
+                self.queue.get(idx)
+            } else if self.repeat == RepeatMode::All {
+                self.shuffle_order.first().and_then(|&i| self.queue.get(i))
+            } else {
+                None
+            }
+        } else {
+            match self.current_index {
+                None => self.queue.first(),
+                Some(cur) if cur + 1 < self.queue.len() => self.queue.get(cur + 1),
+                Some(_) if self.repeat == RepeatMode::All => self.queue.first(),
+                Some(_) => None,
+            }
+        };
+
+        candidate
+            .filter(|t| Some(t.video_id.as_str()) != current_vid)
+            .cloned()
+    }
+
     pub fn next_track(&mut self, is_auto_eof: bool) -> Option<Track> {
         if self.queue.is_empty() {
             return None;
@@ -304,10 +341,17 @@ impl QueueState {
 enum InternalMsg {
     TrackReady {
         generation: u64,
+        video_id: String,
         decoder: Box<AudioDecoder>,
+        primed_pcm: Vec<f32>,
+        primed_eof: bool,
         stream_info: Box<AudioStreamInfo>,
         buffered_bytes: Arc<AtomicUsize>,
         stream_cancelled: Arc<AtomicBool>,
+        started_at: Instant,
+        resolve_ms: u64,
+        decoder_open_ms: u64,
+        prime_ms: u64,
     },
     TrackLoadFailed {
         generation: u64,
@@ -394,6 +438,9 @@ pub(crate) struct EngineActor {
     start_paused: bool,
     load_task: Option<TokioJoinHandle<()>>,
     load_cancel: Option<Arc<AtomicBool>>,
+    prefetch_task: Option<TokioJoinHandle<()>>,
+    prefetched_video_id: Option<String>,
+    reusable_output: Option<AudioOutput>,
     active_session: Option<ActiveSession>,
     finished_notify: Arc<Notify>,
 }
@@ -424,6 +471,9 @@ impl EngineActor {
             start_paused: false,
             load_task: None,
             load_cancel: None,
+            prefetch_task: None,
+            prefetched_video_id: None,
+            reusable_output: None,
             active_session: None,
             finished_notify: Arc::new(Notify::new()),
         }
@@ -481,11 +531,13 @@ impl EngineActor {
                 self.queue.enqueue(track);
                 self.sync_queue_into_snapshot();
                 self.publish_snapshot(false);
+                self.schedule_next_track_prefetch();
             }
             AudioCommand::PlayNext(track) => {
                 self.queue.play_next(track);
                 self.sync_queue_into_snapshot();
                 self.publish_snapshot(false);
+                self.schedule_next_track_prefetch();
             }
             AudioCommand::TogglePlayPause => match self.snapshot.status {
                 PlaybackStatus::Playing | PlaybackStatus::Buffering => self.pause_playback(),
@@ -545,10 +597,12 @@ impl EngineActor {
             AudioCommand::ToggleShuffle => {
                 self.snapshot.shuffle = self.queue.toggle_shuffle();
                 self.publish_snapshot(false);
+                self.schedule_next_track_prefetch();
             }
             AudioCommand::CycleRepeat => {
                 self.snapshot.repeat = self.queue.cycle_repeat();
                 self.publish_snapshot(false);
+                self.schedule_next_track_prefetch();
             }
             AudioCommand::ClearQueue => {
                 self.queue.clear();
@@ -586,10 +640,17 @@ impl EngineActor {
         match msg {
             InternalMsg::TrackReady {
                 generation,
+                video_id,
                 decoder,
+                primed_pcm,
+                primed_eof,
                 stream_info,
                 buffered_bytes,
                 stream_cancelled,
+                started_at,
+                resolve_ms,
+                decoder_open_ms,
+                prime_ms,
             } => {
                 if generation != self.generation {
                     stream_cancelled.store(true, Ordering::Release);
@@ -609,7 +670,7 @@ impl EngineActor {
                     .unwrap_or(0);
 
                 let ring_capacity = ring_buffer_capacity_samples(sample_rate);
-                let (producer, consumer) = RingBuffer::<f32>::new(ring_capacity);
+                let (mut producer, consumer) = RingBuffer::<f32>::new(ring_capacity);
 
                 let finished_notify = Arc::new(Notify::new());
                 self.finished_notify = Arc::clone(&finished_notify);
@@ -622,15 +683,84 @@ impl EngineActor {
                     finished_notify,
                 ));
 
-                let output = match AudioOutput::start(sample_rate, consumer, Arc::clone(&clock)) {
-                    Ok(out) => out,
-                    Err(err) => {
-                        stream_cancelled.store(true, Ordering::Release);
-                        clock.request_stop();
-                        self.set_error(err.to_string());
-                        return;
+                // Pre-fill ring buffer with the already-decoded initial PCM frames so the very
+                // first OS audio callback outputs real audio immediately with zero underrun delay.
+                let mut primed_written = 0usize;
+                let max_even = (producer.slots() & !1).min(primed_pcm.len() & !1);
+                if max_even >= 2 {
+                    if let Ok(mut chunk) = producer.write_chunk(max_even) {
+                        let (s1, s2) = chunk.as_mut_slices();
+                        let n1 = s1.len();
+                        s1.copy_from_slice(&primed_pcm[..n1]);
+                        if !s2.is_empty() {
+                            s2.copy_from_slice(&primed_pcm[n1..n1 + s2.len()]);
+                        }
+                        chunk.commit_all();
+                        primed_written = max_even;
+                    }
+                }
+                let leftover_primed = if primed_written < primed_pcm.len() {
+                    primed_pcm[primed_written..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                if primed_eof && leftover_primed.is_empty() {
+                    clock.decoder_eof.store(true, Ordering::Release);
+                }
+
+                let output_t0 = Instant::now();
+                let mut reused_output = false;
+                let mut consumer_opt = Some(consumer);
+                let mut output_opt: Option<AudioOutput> = None;
+
+                if let Some(mut cached_out) = self.reusable_output.take() {
+                    let c = consumer_opt.take().expect("consumer available");
+                    if cached_out.try_reuse(sample_rate, c, Arc::clone(&clock)) {
+                        reused_output = true;
+                        output_opt = Some(cached_out);
+                    } else {
+                        // Sample rate changed or backend closed: drop old output off-thread and open fresh.
+                        self.rt_handle.spawn_blocking(move || {
+                            cached_out.stop();
+                        });
+                    }
+                }
+
+                let output = match output_opt {
+                    Some(out) => out,
+                    None => {
+                        // If try_reuse failed, it consumed `consumer`; recreate the ring buffer & re-prime.
+                        let fresh_consumer = match consumer_opt.take() {
+                            Some(c) => c,
+                            None => {
+                                let (mut new_prod, new_cons) = RingBuffer::<f32>::new(ring_capacity);
+                                if primed_written >= 2 {
+                                    if let Ok(mut chunk) = new_prod.write_chunk(primed_written) {
+                                        let (s1, s2) = chunk.as_mut_slices();
+                                        let n1 = s1.len();
+                                        s1.copy_from_slice(&primed_pcm[..n1]);
+                                        if !s2.is_empty() {
+                                            s2.copy_from_slice(&primed_pcm[n1..n1 + s2.len()]);
+                                        }
+                                        chunk.commit_all();
+                                    }
+                                }
+                                producer = new_prod;
+                                new_cons
+                            }
+                        };
+                        match AudioOutput::start(sample_rate, fresh_consumer, Arc::clone(&clock)) {
+                            Ok(out) => out,
+                            Err(err) => {
+                                stream_cancelled.store(true, Ordering::Release);
+                                clock.request_stop();
+                                self.set_error(err.to_string());
+                                return;
+                            }
+                        }
                     }
                 };
+                let output_ms = output_t0.elapsed().as_millis() as u64;
 
                 let pending_seek_ms = Arc::new(AtomicU64::new(NO_PENDING_SEEK));
                 let decoder_clock = Arc::clone(&clock);
@@ -638,12 +768,17 @@ impl EngineActor {
                 let decoder_cancel = Arc::clone(&stream_cancelled);
                 let internal_tx = self.internal_tx.clone();
 
+                let primed_state = PrimedAudio {
+                    leftover_pcm: leftover_primed,
+                    reached_eof: primed_eof,
+                };
                 let decoder_thread = match thread::Builder::new()
                     .name("ytm-audio-decoder".to_string())
                     .spawn(move || {
                         run_decoder_loop(
                             *decoder,
                             producer,
+                            primed_state,
                             decoder_clock,
                             decoder_seek,
                             decoder_cancel,
@@ -679,14 +814,33 @@ impl EngineActor {
                     PlaybackStatus::Playing
                 };
 
+                info!(
+                    video_id = %video_id,
+                    client = %stream_info.client_name,
+                    itag = stream_info.itag,
+                    sample_rate,
+                    resolve_ms,
+                    decoder_open_ms,
+                    prime_ms,
+                    output_ms,
+                    reused_output,
+                    total_startup_ms = started_at.elapsed().as_millis() as u64,
+                    "audio playback ready"
+                );
+
                 let status = self.snapshot.status.clone();
                 self.publish_snapshot(true);
                 let _ = self.event_tx.send(AudioEvent::StatusChanged(status));
+
+                // Quietly pre-resolve the next track's stream URL in the background now that
+                // current playback is live.
+                self.schedule_next_track_prefetch();
             }
             InternalMsg::TrackLoadFailed { generation, error } => {
                 if generation != self.generation {
                     return;
                 }
+                self.release_reusable_output();
                 self.set_error(error);
             }
             InternalMsg::SeekCompleted {
@@ -703,7 +857,7 @@ impl EngineActor {
                 if generation != self.generation {
                     return;
                 }
-                self.cancel_active_pipeline();
+                self.cancel_active_pipeline(false);
                 self.set_error(error);
             }
         }
@@ -728,10 +882,20 @@ impl EngineActor {
     }
 
     fn start_loading_track(&mut self, track: Track, start_paused: bool) {
+        let started_at = Instant::now();
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.start_paused = start_paused;
-        self.cancel_active_pipeline();
+        self.cancel_active_pipeline(true);
+
+        // If the track we're about to play was NOT the currently prefetched target, drop stale prefetch.
+        if self.prefetched_video_id.as_deref() != Some(track.video_id.as_str()) {
+            self.cancel_prefetch();
+        } else {
+            // Keep any still-in-flight prefetch alive so `resolve_stream` deduplicates against it!
+            self.prefetched_video_id = None;
+            self.prefetch_task = None;
+        }
 
         let estimated_duration_ms = track
             .duration_secs
@@ -763,6 +927,7 @@ impl EngineActor {
         let video_id = track.video_id.clone();
 
         let task = self.rt_handle.spawn(async move {
+            let resolve_t0 = Instant::now();
             let stream_info = match resolver.resolve_stream(&video_id, false).await {
                 Ok(info) => info,
                 Err(err) => {
@@ -775,6 +940,7 @@ impl EngineActor {
                     return;
                 }
             };
+            let resolve_ms = resolve_t0.elapsed().as_millis() as u64;
 
             if stream_cancelled.load(Ordering::Acquire) {
                 return;
@@ -785,29 +951,77 @@ impl EngineActor {
                 rt_handle.clone(),
                 http,
                 resolver,
-                video_id,
+                video_id.clone(),
                 stream_info.clone(),
                 Arc::clone(&buffered_bytes),
                 Arc::clone(&stream_cancelled),
             );
             let mime = (!stream_info.mime_type.is_empty()).then(|| stream_info.mime_type.clone());
+            let cancel_for_open = Arc::clone(&stream_cancelled);
 
-            let probe_result =
-                tokio::task::spawn_blocking(move || AudioDecoder::open(Box::new(source), mime.as_deref()))
-                    .await;
+            let probe_result = tokio::task::spawn_blocking(move || {
+                let open_t0 = Instant::now();
+                let mut decoder = AudioDecoder::open(Box::new(source), mime.as_deref())?;
+                let decoder_open_ms = open_t0.elapsed().as_millis() as u64;
+
+                // Prime ~40-60ms of decoded stereo PCM (2 packets) before attaching audio output
+                // so the very first hardware callback plays real audio without an initial underrun.
+                let prime_t0 = Instant::now();
+                let target_samples = ((decoder.sample_rate().max(8_000) as usize * 50) / 1000) * 2;
+                let mut primed_pcm = Vec::with_capacity(target_samples.max(4096));
+                let mut pkt_buf = Vec::with_capacity(4096);
+                let mut primed_eof = false;
+                for _ in 0..3 {
+                    if cancel_for_open.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match decoder.decode_next_stereo(&mut pkt_buf) {
+                        Ok(true) => {
+                            primed_pcm.extend_from_slice(&pkt_buf);
+                            if primed_pcm.len() >= target_samples {
+                                break;
+                            }
+                        }
+                        Ok(false) => {
+                            primed_eof = true;
+                            break;
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "initial PCM prime packet failed; continuing");
+                            break;
+                        }
+                    }
+                }
+                let prime_ms = prime_t0.elapsed().as_millis() as u64;
+                Ok::<_, ytm_core::YtmError>((
+                    decoder,
+                    primed_pcm,
+                    primed_eof,
+                    decoder_open_ms,
+                    prime_ms,
+                ))
+            })
+            .await;
 
             if stream_cancelled.load(Ordering::Acquire) {
                 return;
             }
 
             match probe_result {
-                Ok(Ok(decoder)) => {
+                Ok(Ok((decoder, primed_pcm, primed_eof, decoder_open_ms, prime_ms))) => {
                     let _ = internal_tx.send(InternalMsg::TrackReady {
                         generation,
+                        video_id,
                         decoder: Box::new(decoder),
+                        primed_pcm,
+                        primed_eof,
                         stream_info: Box::new(stream_info),
                         buffered_bytes,
                         stream_cancelled,
+                        started_at,
+                        resolve_ms,
+                        decoder_open_ms,
+                        prime_ms,
                     });
                 }
                 Ok(Err(err)) => {
@@ -884,7 +1098,8 @@ impl EngineActor {
     fn stop_playback(&mut self, clear_current_track: bool) {
         self.generation = self.generation.wrapping_add(1);
         self.start_paused = false;
-        self.cancel_active_pipeline();
+        self.cancel_prefetch();
+        self.cancel_active_pipeline(false);
 
         let track_changed = clear_current_track && self.snapshot.current_track.is_some();
         if clear_current_track {
@@ -938,24 +1153,87 @@ impl EngineActor {
         let _ = self.event_tx.send(AudioEvent::Error(msg));
     }
 
-    fn cancel_active_pipeline(&mut self) {
+    fn schedule_next_track_prefetch(&mut self) {
+        // Only prefetch once the current track is actively loaded (never contend with active startup).
+        if self.active_session.is_none() {
+            return;
+        }
+        let Some(next) = self.queue.peek_next_track() else {
+            return;
+        };
+        if self.prefetched_video_id.as_deref() == Some(next.video_id.as_str()) {
+            return;
+        }
+        self.cancel_prefetch();
+        let vid = next.video_id;
+        self.prefetched_video_id = Some(vid.clone());
+        let resolver = Arc::clone(&self.resolver);
+        self.prefetch_task = Some(self.rt_handle.spawn(async move {
+            let t0 = Instant::now();
+            match resolver.resolve_stream(&vid, false).await {
+                Ok(info) => debug!(
+                    video_id = %vid,
+                    client = %info.client_name,
+                    itag = info.itag,
+                    prefetch_ms = t0.elapsed().as_millis() as u64,
+                    "prefetched next track stream URL"
+                ),
+                Err(err) => debug!(
+                    video_id = %vid,
+                    error = %err,
+                    "background next-track stream prefetch skipped"
+                ),
+            }
+        }));
+    }
+
+    fn cancel_prefetch(&mut self) {
+        if let Some(task) = self.prefetch_task.take() {
+            task.abort();
+        }
+        self.prefetched_video_id = None;
+    }
+
+    fn release_reusable_output(&mut self) {
+        if let Some(output) = self.reusable_output.take() {
+            self.rt_handle.spawn_blocking(move || {
+                output.stop();
+            });
+        }
+    }
+
+    fn cancel_active_pipeline(&mut self, keep_output_for_switch: bool) {
         if let Some(cancel) = self.load_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
         if let Some(task) = self.load_task.take() {
             task.abort();
         }
-        if let Some(session) = self.active_session.take() {
+        if let Some(mut session) = self.active_session.take() {
             session.signal_stop_immediate();
-            // Join output + decoder threads off the async runtime thread so track switches stay instant.
+            if keep_output_for_switch {
+                if let Some(mut output) = session.output.take() {
+                    output.detach();
+                    if let Some(prev) = self.reusable_output.replace(output) {
+                        self.rt_handle.spawn_blocking(move || {
+                            prev.stop();
+                        });
+                    }
+                }
+            }
+            // Join remaining decoder/output threads off the async runtime thread so switches stay instant.
             self.rt_handle.spawn_blocking(move || {
                 session.stop_blocking();
             });
+        }
+        if !keep_output_for_switch {
+            self.release_reusable_output();
         }
     }
 
     fn shutdown(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.cancel_prefetch();
         if let Some(cancel) = self.load_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -964,6 +1242,9 @@ impl EngineActor {
         }
         if let Some(session) = self.active_session.take() {
             session.stop_blocking();
+        }
+        if let Some(output) = self.reusable_output.take() {
+            output.stop();
         }
         self.snapshot.status = PlaybackStatus::Stopped;
         self.snapshot.position_ms = 0;
@@ -995,16 +1276,66 @@ impl EngineActor {
     }
 }
 
+struct PrimedAudio {
+    leftover_pcm: Vec<f32>,
+    reached_eof: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_decoder_loop(
     mut decoder: AudioDecoder,
     mut producer: rtrb::Producer<f32>,
+    primed: PrimedAudio,
     clock: Arc<PlaybackClock>,
     pending_seek_ms: Arc<AtomicU64>,
     stream_cancelled: Arc<AtomicBool>,
     internal_tx: mpsc::UnboundedSender<InternalMsg>,
     generation: u64,
 ) {
+    let initial_pcm = primed.leftover_pcm;
+    let mut reached_eof = primed.reached_eof;
     let mut pcm = Vec::with_capacity(4096);
+
+    // Flush any leftover primed samples that didn't fit in the initial ring buffer fill.
+    if !initial_pcm.is_empty() {
+        let mut offset = 0usize;
+        while offset < initial_pcm.len() {
+            if clock.stopped.load(Ordering::Acquire) || stream_cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            if pending_seek_ms.load(Ordering::Acquire) != NO_PENDING_SEEK {
+                break;
+            }
+            let free = producer.slots() & !1;
+            if free >= 2 {
+                let to_write = (initial_pcm.len() - offset).min(free);
+                if let Ok(mut chunk) = producer.write_chunk(to_write) {
+                    let (s1, s2) = chunk.as_mut_slices();
+                    let n1 = s1.len();
+                    s1.copy_from_slice(&initial_pcm[offset..offset + n1]);
+                    if !s2.is_empty() {
+                        s2.copy_from_slice(&initial_pcm[offset + n1..offset + n1 + s2.len()]);
+                    }
+                    chunk.commit_all();
+                    offset += to_write;
+                    clock.notify_output();
+                }
+            } else {
+                let guard = clock
+                    .decoder_wake_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !clock.stopped.load(Ordering::Acquire)
+                    && pending_seek_ms.load(Ordering::Acquire) == NO_PENDING_SEEK
+                    && producer.slots() < 2
+                {
+                    let _ = clock
+                        .decoder_wake_cv
+                        .wait_timeout(guard, Duration::from_millis(15));
+                }
+            }
+        }
+    }
 
     loop {
         if clock.stopped.load(Ordering::Acquire) || stream_cancelled.load(Ordering::Acquire) {
@@ -1015,6 +1346,7 @@ fn run_decoder_loop(
         if seek_target != NO_PENDING_SEEK {
             match decoder.seek_ms(seek_target) {
                 Ok(actual_ms) => {
+                    reached_eof = false;
                     clock.decoder_eof.store(false, Ordering::Release);
                     clock.set_seek_position(actual_ms);
                     clock.request_flush();
@@ -1066,7 +1398,13 @@ fn run_decoder_loop(
             continue;
         }
 
-        match decoder.decode_next_stereo(&mut pcm) {
+        let decode_step = if reached_eof {
+            Ok(false)
+        } else {
+            decoder.decode_next_stereo(&mut pcm)
+        };
+
+        match decode_step {
             Ok(true) => {
                 let mut offset = 0usize;
                 while offset < pcm.len() {
@@ -1271,6 +1609,38 @@ mod tests {
         q.clear();
         assert!(q.queue.is_empty());
         assert_eq!(q.current_index, None);
+    }
+
+    #[test]
+    fn queue_peek_next_track_honors_linear_shuffle_and_repeat_without_mutating() {
+        let mut q = QueueState::default();
+        let tracks = vec![make_track("t0"), make_track("t1"), make_track("t2")];
+        q.play_track(tracks[0].clone(), tracks.clone(), 0);
+
+        // Linear: peeks t1 without advancing current_index.
+        assert_eq!(q.peek_next_track().unwrap().video_id, "t1");
+        assert_eq!(q.current_index, Some(0));
+
+        // At last track with RepeatMode::Off: no next track to prefetch.
+        q.play_queue_index(2);
+        assert!(q.peek_next_track().is_none());
+
+        // With RepeatMode::All: wraps around and peeks t0.
+        q.repeat = RepeatMode::All;
+        assert_eq!(q.peek_next_track().unwrap().video_id, "t0");
+        assert_eq!(q.current_index, Some(2));
+
+        // PlayNext inserts immediately after current and updates peek_next_track cleanly.
+        q.repeat = RepeatMode::Off;
+        q.play_queue_index(0);
+        q.play_next(make_track("urgent_next"));
+        assert_eq!(q.peek_next_track().unwrap().video_id, "urgent_next");
+
+        // Shuffle mode: peek matches the exact track next_track(false) will pick.
+        q.toggle_shuffle();
+        let peeked = q.peek_next_track().map(|t| t.video_id);
+        let actual = q.next_track(false).map(|t| t.video_id);
+        assert_eq!(peeked, actual);
     }
 
     struct DummyResolver;

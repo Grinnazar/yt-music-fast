@@ -306,6 +306,28 @@ impl AudioOutput {
         }
     }
 
+    pub fn try_reuse(
+        &mut self,
+        sample_rate: u32,
+        consumer: rtrb::Consumer<f32>,
+        shared: Arc<PlaybackClock>,
+    ) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            self.inner.try_reuse(sample_rate, consumer, shared)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (sample_rate, consumer, shared);
+            false
+        }
+    }
+
+    pub fn detach(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        self.inner.detach();
+    }
+
     pub fn pause(&self) {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         self.inner.pause();

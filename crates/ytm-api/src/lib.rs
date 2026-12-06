@@ -46,6 +46,12 @@ impl YtmClient {
         self.inner.audio_quality()
     }
 
+    /// Proactively warms the web player cipher (disk cache + `iframe_api` check + persistent JS
+    /// runtime) and guest `visitorData` in the background so first-track Play is immediate.
+    pub async fn warmup_playback(&self) {
+        self.inner.warmup_playback().await;
+    }
+
     pub async fn load_saved_session(&self) -> Result<Option<AccountInfo>, YtmError> {
         let Some(mut session) = auth::load_session_from_disk()? else {
             return Ok(None);

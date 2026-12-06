@@ -1,8 +1,15 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::{Duration, Instant};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc as std_mpsc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use boa_engine::{Context, Source};
-use tracing::{debug, warn};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+use tracing::{debug, info, warn};
 use url::Url;
 use ytm_core::YtmError;
 
@@ -13,6 +20,12 @@ const PLAYER_USER_AGENT: &str =
 
 pub const PLAYER_CIPHER_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 pub const PLAYER_CIPHER_MIN_REFRESH_AGE: Duration = Duration::from_secs(5 * 60);
+
+const CIPHER_CACHE_SCHEMA_VERSION: u32 = 1;
+const MAX_DISK_CACHE_SCRIPT_BYTES: usize = 512 * 1024;
+const MAX_CIPHER_STMT_LEN: usize = 32_768;
+const MAX_HELPER_ROOT_TOTAL_BYTES: usize = 8_192;
+const MAX_HELPER_TRANSITIVE_BYTES: usize = 16_384;
 
 const PROBE_URL: &str =
     "https://rr1---sn-test.googlevideo.com/videoplayback?expire=1800000000&n=abcDEF1234567890";
@@ -48,7 +61,7 @@ var HTMLMediaElement = function(){};
 var MediaSource = function(){};
 "#;
 
-/// Cached YouTube web player cipher bundle (typically ~22 KiB extracted slice + `sts`).
+/// Cached YouTube web player cipher bundle (typically ~25-40 KiB extracted slice + `sts`).
 #[derive(Debug, Clone)]
 pub struct PlayerCipher {
     pub player_id: String,
@@ -56,6 +69,245 @@ pub struct PlayerCipher {
     pub prepared_script: String,
     pub is_sliced: bool,
     pub fetched_at: Instant,
+}
+
+impl PlayerCipher {
+    pub(crate) fn runtime_cache_key(&self) -> String {
+        script_runtime_key(&self.player_id, self.signature_timestamp, &self.prepared_script)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiskCachedCipher {
+    schema_version: u32,
+    player_id: String,
+    signature_timestamp: u64,
+    prepared_script: String,
+    is_sliced: bool,
+    cached_at_unix: u64,
+}
+
+fn script_runtime_key(player_id: &str, sts: u64, script: &str) -> String {
+    // Fast FNV-1a 64-bit hash so script changes always invalidate the warm JS context.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in script.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{player_id}:{sts}:{}:{hash:016x}", script.len())
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Returns the default on-disk cache path for the extracted `base.js` cipher slice.
+pub fn cipher_cache_file_path() -> Option<PathBuf> {
+    ProjectDirs::from("io", "resona", "resona")
+        .map(|dirs| dirs.cache_dir().join("player_cipher.json"))
+        .or_else(|| crate::auth::config_dir().ok().map(|d| d.join("player_cipher.json")))
+}
+
+/// Loads a fresh, self-verified [`PlayerCipher`] from disk and pre-warms the persistent JS runtime.
+pub async fn load_disk_cached_cipher() -> Option<PlayerCipher> {
+    let path = cipher_cache_file_path()?;
+    load_disk_cached_cipher_from_path(&path).await
+}
+
+pub(crate) async fn load_disk_cached_cipher_from_path(path: &Path) -> Option<PlayerCipher> {
+    let path_owned = path.to_path_buf();
+    let t0 = Instant::now();
+    let raw = tokio::task::spawn_blocking(move || fs::read_to_string(&path_owned))
+        .await
+        .ok()?
+        .ok()?;
+
+    let disk: DiskCachedCipher = match serde_json::from_str(&raw) {
+        Ok(d) => d,
+        Err(err) => {
+            debug!(path = %path.display(), error = %err, "ignoring corrupt disk cipher cache");
+            return None;
+        }
+    };
+
+    if disk.schema_version != CIPHER_CACHE_SCHEMA_VERSION
+        || disk.player_id.is_empty()
+        || disk.prepared_script.is_empty()
+        || !disk.is_sliced
+        || disk.prepared_script.len() > MAX_DISK_CACHE_SCRIPT_BYTES
+    {
+        return None;
+    }
+
+    let now = unix_now_secs();
+    let age_secs = now.saturating_sub(disk.cached_at_unix);
+    if age_secs >= PLAYER_CIPHER_TTL.as_secs() {
+        debug!(
+            player_id = %disk.player_id,
+            age_secs,
+            "disk cipher cache expired"
+        );
+        return None;
+    }
+
+    let cipher = PlayerCipher {
+        player_id: disk.player_id,
+        signature_timestamp: disk.signature_timestamp,
+        prepared_script: disk.prepared_script,
+        is_sliced: disk.is_sliced,
+        fetched_at: Instant::now()
+            .checked_sub(Duration::from_secs(age_secs))
+            .unwrap_or_else(Instant::now),
+    };
+
+    if let Err(err) = warm_cipher_runtime(&cipher).await {
+        warn!(
+            player_id = %cipher.player_id,
+            error = %err,
+            "disk cipher cache failed self-check; ignoring"
+        );
+        return None;
+    }
+
+    info!(
+        player_id = %cipher.player_id,
+        sts = cipher.signature_timestamp,
+        script_bytes = cipher.prepared_script.len(),
+        age_secs,
+        warmup_ms = t0.elapsed().as_millis() as u64,
+        "loaded and warmed YouTube player cipher from disk cache"
+    );
+    Some(cipher)
+}
+
+pub(crate) fn save_disk_cached_cipher(cipher: &PlayerCipher) {
+    if let Some(path) = cipher_cache_file_path() {
+        if let Err(err) = save_disk_cached_cipher_to_path(&path, cipher) {
+            debug!(path = %path.display(), error = %err, "failed saving disk cipher cache");
+        }
+    }
+}
+
+pub(crate) fn save_disk_cached_cipher_to_path(
+    path: &Path,
+    cipher: &PlayerCipher,
+) -> Result<(), YtmError> {
+    if !cipher.is_sliced || cipher.prepared_script.len() > MAX_DISK_CACHE_SCRIPT_BYTES {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let payload = DiskCachedCipher {
+        schema_version: CIPHER_CACHE_SCHEMA_VERSION,
+        player_id: cipher.player_id.clone(),
+        signature_timestamp: cipher.signature_timestamp,
+        prepared_script: cipher.prepared_script.clone(),
+        is_sliced: cipher.is_sliced,
+        cached_at_unix: unix_now_secs(),
+    };
+    let serialized = serde_json::to_string(&payload)
+        .map_err(|e| YtmError::Parse(format!("failed serializing disk cipher cache: {e}")))?;
+
+    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    fs::write(&tmp_path, serialized.as_bytes())?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        // On Windows, rename fails if target exists; fall back to direct write + cleanup.
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(path, serialized.as_bytes()).map_err(|_| err)?;
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Persistent Warm JS Cipher Worker Thread (0% idle CPU, <1ms warm decipher)
+// ============================================================================
+
+struct CipherWorkerReq {
+    cache_key: String,
+    prepared_script: String,
+    input: CipherInput,
+    reply: oneshot::Sender<Result<String, YtmError>>,
+}
+
+struct LoadedJsContext {
+    cache_key: String,
+    ctx: Context,
+}
+
+static CIPHER_WORKER_TX: OnceLock<std_mpsc::Sender<CipherWorkerReq>> = OnceLock::new();
+
+fn cipher_worker_tx() -> &'static std_mpsc::Sender<CipherWorkerReq> {
+    CIPHER_WORKER_TX.get_or_init(|| {
+        let (tx, rx) = std_mpsc::channel::<CipherWorkerReq>();
+        let _ = thread::Builder::new()
+            .name("ytm-cipher-js".to_string())
+            .spawn(move || run_cipher_worker(rx));
+        tx
+    })
+}
+
+fn run_cipher_worker(rx: std_mpsc::Receiver<CipherWorkerReq>) {
+    let mut loaded: Option<LoadedJsContext> = None;
+
+    while let Ok(req) = rx.recv() {
+        let res = execute_in_warm_context(
+            &mut loaded,
+            &req.cache_key,
+            &req.prepared_script,
+            &req.input,
+        );
+        let _ = req.reply.send(res);
+    }
+}
+
+fn execute_in_warm_context(
+    loaded: &mut Option<LoadedJsContext>,
+    cache_key: &str,
+    prepared_script: &str,
+    input: &CipherInput,
+) -> Result<String, YtmError> {
+    let already_warm = loaded
+        .as_ref()
+        .is_some_and(|entry| entry.cache_key == cache_key);
+
+    if already_warm {
+        if let Some(entry) = loaded.as_mut() {
+            match call_decipher_in_context(&mut entry.ctx, input) {
+                Ok(url) => return Ok(url),
+                Err(err) => {
+                    // Guard against any unexpected state corruption inside the reused JS realm:
+                    // rebuild the context cleanly once before surfacing the error.
+                    debug!(error = %err, "warm JS cipher call failed; retrying with fresh context");
+                    *loaded = None;
+                }
+            }
+        }
+    }
+
+    let mut ctx = Context::default();
+    ctx.eval(Source::from_bytes(prepared_script.as_bytes()))
+        .map_err(|e| YtmError::StreamUnavailable(format!("JS cipher init failed: {e}")))?;
+
+    let resolved = call_decipher_in_context(&mut ctx, input)?;
+    *loaded = Some(LoadedJsContext {
+        cache_key: cache_key.to_string(),
+        ctx,
+    });
+    Ok(resolved)
+}
+
+/// Pre-initializes and self-verifies `cipher` inside the persistent warm `boa_engine` worker.
+pub async fn warm_cipher_runtime(cipher: &PlayerCipher) -> Result<(), YtmError> {
+    let probe = CipherInput {
+        url: PROBE_URL.to_string(),
+        sp: PROBE_SP.to_string(),
+        s: PROBE_SIG.to_string(),
+    };
+    decipher_stream_url(cipher, probe).await.map(|_| ())
 }
 
 /// Decoded inputs from an InnerTube format's `signatureCipher` / `cipher` or direct `url`.
@@ -96,12 +348,42 @@ pub fn parse_signature_cipher(raw: &str) -> Result<CipherInput, YtmError> {
 }
 
 /// Downloads YouTube's active web player script (`base.js`), extracts `signatureTimestamp`,
-/// builds a minimal self-verified JS cipher slice (with automatic full-script fallback), and
-/// returns a ready-to-use [`PlayerCipher`].
+/// builds a minimal self-verified JS cipher slice (with automatic full-script fallback), warms
+/// the persistent JS runtime, persists the slice to disk, and returns a ready [`PlayerCipher`].
 pub async fn fetch_player_cipher(http: &reqwest::Client) -> Result<PlayerCipher, YtmError> {
-    let (player_id, base_js_url) = discover_player_js_url(http).await?;
-    debug!(player_id = %player_id, url = %base_js_url, "fetching YouTube web player base.js");
+    fetch_player_cipher_with_existing(http, None).await
+}
 
+/// Discovers YouTube's active player ID (`iframe_api`, ~1 KiB) and reuses `existing` without
+/// re-downloading the 3 MB `base.js` if the `player_id` matches and `existing` is already sliced.
+pub async fn fetch_player_cipher_with_existing(
+    http: &reqwest::Client,
+    existing: Option<&PlayerCipher>,
+) -> Result<PlayerCipher, YtmError> {
+    let total_t0 = Instant::now();
+    let (player_id, base_js_url) = discover_player_js_url(http).await?;
+    let discover_ms = total_t0.elapsed().as_millis() as u64;
+
+    if let Some(prev) = existing {
+        if prev.player_id == player_id && prev.is_sliced {
+            let mut refreshed = prev.clone();
+            refreshed.fetched_at = Instant::now();
+            if warm_cipher_runtime(&refreshed).await.is_ok() {
+                let to_save = refreshed.clone();
+                let _ = tokio::task::spawn_blocking(move || save_disk_cached_cipher(&to_save)).await;
+                info!(
+                    player_id = %player_id,
+                    discover_ms,
+                    total_ms = total_t0.elapsed().as_millis() as u64,
+                    "YouTube player ID unchanged; reused cached cipher slice without downloading base.js"
+                );
+                return Ok(refreshed);
+            }
+        }
+    }
+
+    debug!(player_id = %player_id, url = %base_js_url, discover_ms, "fetching YouTube web player base.js");
+    let fetch_t0 = Instant::now();
     let resp = http
         .get(&base_js_url)
         .header(reqwest::header::USER_AGENT, PLAYER_USER_AGENT)
@@ -121,6 +403,8 @@ pub async fn fetch_player_cipher(http: &reqwest::Client) -> Result<PlayerCipher,
         .text()
         .await
         .map_err(|e| YtmError::Network(format!("base.js read failed: {e}")))?;
+    let base_js_bytes = base_js.len();
+    let fetch_ms = fetch_t0.elapsed().as_millis() as u64;
 
     let signature_timestamp = extract_signature_timestamp(&base_js).ok_or_else(|| {
         YtmError::Parse(format!(
@@ -128,40 +412,138 @@ pub async fn fetch_player_cipher(http: &reqwest::Client) -> Result<PlayerCipher,
         ))
     })?;
 
+    let prep_t0 = Instant::now();
     let player_id_clone = player_id.clone();
-    let (prepared_script, is_sliced) = tokio::task::spawn_blocking(move || {
-        prepare_and_verify_player_script(&base_js, &player_id_clone)
+    let (sliced_res, full_opt, base_js_fallback) = tokio::task::spawn_blocking(move || {
+        let sliced = build_sliced_player_script(&base_js);
+        let full = match &sliced {
+            Ok(_) => None,
+            Err(err) => {
+                warn!(
+                    player_id = %player_id_clone,
+                    error = %err,
+                    "could not slice base.js; falling back to full base.js"
+                );
+                Some(build_full_player_script(&base_js))
+            }
+        };
+        (sliced, full, base_js)
     })
     .await
-    .map_err(|e| YtmError::Api(format!("cipher prepare task panicked: {e}")))??;
+    .map_err(|e| YtmError::Api(format!("cipher prepare task panicked: {e}")))?;
 
-    debug!(
-        player_id = %player_id,
-        sts = signature_timestamp,
-        script_bytes = prepared_script.len(),
-        is_sliced,
-        "prepared YouTube web player cipher"
-    );
+    let slice_ms = prep_t0.elapsed().as_millis() as u64;
 
-    Ok(PlayerCipher {
-        player_id,
+    let verify_t0 = Instant::now();
+    let mut chosen: Option<(String, bool)> = None;
+
+    if let Ok(sliced_script) = sliced_res {
+        let candidate = PlayerCipher {
+            player_id: player_id.clone(),
+            signature_timestamp,
+            prepared_script: sliced_script.clone(),
+            is_sliced: true,
+            fetched_at: Instant::now(),
+        };
+        match warm_cipher_runtime(&candidate).await {
+            Ok(()) => {
+                chosen = Some((sliced_script, true));
+            }
+            Err(err) => {
+                warn!(
+                    player_id = %player_id,
+                    error = %err,
+                    "minimal base.js cipher slice failed self-check; falling back to full base.js"
+                );
+            }
+        }
+    }
+
+    let (prepared_script, is_sliced) = match chosen {
+        Some(pair) => pair,
+        None => {
+            let full_script = match full_opt {
+                Some(res) => res?,
+                None => tokio::task::spawn_blocking(move || build_full_player_script(&base_js_fallback))
+                    .await
+                    .map_err(|e| YtmError::Api(format!("cipher full build panicked: {e}")))??,
+            };
+            let candidate = PlayerCipher {
+                player_id: player_id.clone(),
+                signature_timestamp,
+                prepared_script: full_script.clone(),
+                is_sliced: false,
+                fetched_at: Instant::now(),
+            };
+            warm_cipher_runtime(&candidate).await.map_err(|err| {
+                YtmError::StreamUnavailable(format!(
+                    "full base.js cipher self-check failed for '{player_id}': {err}"
+                ))
+            })?;
+            (full_script, false)
+        }
+    };
+    let verify_ms = verify_t0.elapsed().as_millis() as u64;
+
+    let cipher = PlayerCipher {
+        player_id: player_id.clone(),
         signature_timestamp,
         prepared_script,
         is_sliced,
         fetched_at: Instant::now(),
-    })
+    };
+
+    if is_sliced {
+        let to_save = cipher.clone();
+        let _ = tokio::task::spawn_blocking(move || save_disk_cached_cipher(&to_save)).await;
+    }
+
+    info!(
+        player_id = %player_id,
+        sts = signature_timestamp,
+        base_js_bytes,
+        script_bytes = cipher.prepared_script.len(),
+        is_sliced,
+        discover_ms,
+        fetch_ms,
+        slice_ms,
+        verify_ms,
+        total_ms = total_t0.elapsed().as_millis() as u64,
+        "prepared and warmed YouTube web player cipher"
+    );
+
+    Ok(cipher)
 }
 
-/// Deciphers a stream's `signatureCipher` (`s`) and throttle parameter (`n`) using the cached
-/// [`PlayerCipher`] inside a blocking worker thread so the async executor is never stalled.
+/// Deciphers a stream's `signatureCipher` (`s`) and throttle parameter (`n`) using the persistent
+/// warm `boa_engine` worker thread (typically <1ms once initialized).
 pub async fn decipher_stream_url(
     cipher: &PlayerCipher,
     input: CipherInput,
 ) -> Result<String, YtmError> {
-    let script = cipher.prepared_script.clone();
-    tokio::task::spawn_blocking(move || decipher_url_sync(&script, &input))
+    let t0 = Instant::now();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let req = CipherWorkerReq {
+        cache_key: cipher.runtime_cache_key(),
+        prepared_script: cipher.prepared_script.clone(),
+        input,
+        reply: reply_tx,
+    };
+    cipher_worker_tx()
+        .send(req)
+        .map_err(|_| YtmError::Api("cipher JS worker channel closed".into()))?;
+
+    let result = reply_rx
         .await
-        .map_err(|e| YtmError::Api(format!("cipher execution task panicked: {e}")))?
+        .map_err(|_| YtmError::Api("cipher JS worker dropped reply".into()))?;
+    debug!(
+        player_id = %cipher.player_id,
+        is_sliced = cipher.is_sliced,
+        decipher_ms = t0.elapsed().as_millis() as u64,
+        ok = result.is_ok(),
+        "deciphered stream URL via warm JS runtime"
+    );
+    result
 }
 
 async fn discover_player_js_url(http: &reqwest::Client) -> Result<(String, String), YtmError> {
@@ -279,6 +661,7 @@ pub(crate) fn extract_signature_timestamp(js: &str) -> Option<u64> {
     None
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_and_verify_player_script(
     base_js: &str,
     player_id: &str,
@@ -468,7 +851,7 @@ pub(crate) fn build_sliced_player_script(base_js: &str) -> Result<String, YtmErr
         .iter()
         .enumerate()
         .filter_map(|(idx, &st)| {
-            if contains_ident_prefix(st, &aa_needle) && st.len() < 4_500 {
+            if contains_ident_prefix(st, &aa_needle) && st.len() < MAX_CIPHER_STMT_LEN {
                 Some(idx)
             } else {
                 None
@@ -519,7 +902,7 @@ pub(crate) fn build_sliced_player_script(base_js: &str) -> Result<String, YtmErr
             if ident.starts_with(&g_dot) && ident != nn_sym {
                 if let Some(idxs) = def_map.get(&ident) {
                     let total_sz: usize = idxs.iter().map(|&i| stmts[i].len()).sum();
-                    if total_sz < 3_000 {
+                    if total_sz < MAX_HELPER_ROOT_TOTAL_BYTES {
                         helper_roots.push(ident);
                     }
                 }
@@ -546,7 +929,7 @@ pub(crate) fn build_sliced_player_script(base_js: &str) -> Result<String, YtmErr
                     if let Some(target_idxs) = def_map.get(&ident) {
                         if !hseen.contains(&ident) {
                             let total_sz: usize = target_idxs.iter().map(|&i| stmts[i].len()).sum();
-                            if total_sz < 6_000 {
+                            if total_sz < MAX_HELPER_TRANSITIVE_BYTES {
                                 hseen.insert(ident.clone());
                                 hq.push_back(ident);
                             }
@@ -613,6 +996,7 @@ pub(crate) fn build_sliced_player_script(base_js: &str) -> Result<String, YtmErr
     Ok(out)
 }
 
+#[cfg(test)]
 pub(crate) fn decipher_url_sync(
     prepared_script: &str,
     input: &CipherInput,
@@ -620,7 +1004,10 @@ pub(crate) fn decipher_url_sync(
     let mut ctx = Context::default();
     ctx.eval(Source::from_bytes(prepared_script.as_bytes()))
         .map_err(|e| YtmError::StreamUnavailable(format!("JS cipher init failed: {e}")))?;
+    call_decipher_in_context(&mut ctx, input)
+}
 
+fn call_decipher_in_context(ctx: &mut Context, input: &CipherInput) -> Result<String, YtmError> {
     let url_json = serde_json::to_string(&input.url)
         .map_err(|e| YtmError::Parse(format!("failed serializing URL for cipher: {e}")))?;
     let sp_json = serde_json::to_string(&input.sp)
@@ -989,18 +1376,10 @@ fn index_statement_defs(
         }
     }
 
-    // `var a = ..., b = ...;` (non-function multi-declarator statements, e.g. constants & regexes)
+    // `var a = ..., b = ...;` (handles both constants/regexes and multi-declarator function/object defs)
     if let Some(after_var) = trimmed.strip_prefix("var ") {
-        if !trimmed.contains("function(") {
-            for name in extract_var_declarator_names(after_var) {
-                def_map.entry(name).or_default().push(idx);
-            }
-            return;
-        }
-        let rest = after_var.trim_start();
-        let n = rest.bytes().take_while(|&b| is_ident_byte(b)).count();
-        if n > 0 && rest[n..].trim_start().starts_with('=') {
-            def_map.entry(rest[..n].to_string()).or_default().push(idx);
+        for name in extract_var_declarator_names(after_var) {
+            def_map.entry(name).or_default().push(idx);
         }
         return;
     }
@@ -1503,5 +1882,114 @@ ZK=function(a,b,c){b=b===void 0?"":b;c=c===void 0?"":c;a=new g.nn(a,!0);a.set("a
             "https://rr1.googlevideo.com/videoplayback?n=TRANSFORMED999&sig=DECSIG"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn slices_large_n_challenge_statement_above_4500_bytes() {
+        // Reproduces YouTube's >4500-byte n-challenge function (`Jq` = ~4.9 KiB in live base.js)
+        // that previously triggered fallback to full 3 MB base.js evaluation.
+        let padding = "0,".repeat(2600); // >5200 bytes inside the n-challenge statement
+        let synthetic_base = format!(
+            r#"var _yt_player={{}};(function(g){{
+var window=this;
+var unrelatedHuge=function(){{return "ignore me ".repeat(500);}};
+aa="signatureCipher;set;reverse;split;join;n;alr;yes;sig;url".split(";");
+g.nn=function(u,decodeN){{this.orig=u;this.params={{}};this.decodeN=decodeN;this.parsed=false;}};
+g.nn.prototype.parse=function(){{
+  if(this.parsed)return;
+  this.parsed=true;
+  var q=this.orig.indexOf("?");
+  this.base=q>=0?this.orig.slice(0,q):this.orig;
+  var pairs=(q>=0?this.orig.slice(q+1):"").split("&");
+  for(var i=0;i<pairs.length;i++){{if(!pairs[i])continue;var kv=pairs[i].split("=");this.params[kv[0]]=kv.slice(1).join("=");}}
+  if(this.decodeN&&this.params[aa[5]]){{this.params[aa[5]]=Nl(this.params[aa[5]]);}}
+}};
+g.nn.prototype.set=function(k,v){{this.parse();this.params[k]=v;}};
+g.nn.prototype.nf=function(){{this.parse();var out=[];for(var k in this.params){{out.push(k+"="+this.params[k]);}}return this.base+"?"+out.join("&");}};
+Nl=function(val){{var tbl=[{padding}1];return tbl.length>0?val[aa[3]]("")[aa[2]]()[aa[4]](""):val;}};
+Kl=function(s){{return s[aa[3]]("")[aa[2]]().slice(2)[aa[4]]("");}};
+ZK=function(a,b,c){{b=b===void 0?"":b;c=c===void 0?"":c;a=new g.nn(a,!0);a.set("alr","yes");c&&(c=Kl(decodeURIComponent(c)),a[aa[1]](b,encodeURIComponent(c)));return a;}};
+}})(_yt_player);"#
+        );
+
+        let (prepared, is_sliced) =
+            prepare_and_verify_player_script(&synthetic_base, "big_n_test").expect("prepare");
+        assert!(is_sliced, "n-challenge >4.5 KiB must still use fast slice");
+        assert!(!prepared.contains("unrelatedHuge"));
+    }
+
+    #[tokio::test]
+    async fn warm_cipher_worker_and_disk_cache_roundtrip() {
+        let synthetic_base = r#"var _yt_player={};(function(g){
+var window=this;
+aa="signatureCipher;set;reverse;split;join;n;alr;yes;sig;url".split(";");
+g.nn=function(u,decodeN){this.orig=u;this.params={};this.decodeN=decodeN;this.parsed=false;};
+g.nn.prototype.parse=function(){
+  if(this.parsed)return;
+  this.parsed=true;
+  var q=this.orig.indexOf("?");
+  this.base=q>=0?this.orig.slice(0,q):this.orig;
+  var pairs=(q>=0?this.orig.slice(q+1):"").split("&");
+  for(var i=0;i<pairs.length;i++){if(!pairs[i])continue;var kv=pairs[i].split("=");this.params[kv[0]]=kv.slice(1).join("=");}
+  if(this.decodeN&&this.params[aa[5]]){this.params[aa[5]]=Nl(this.params[aa[5]]);}
+};
+g.nn.prototype.set=function(k,v){this.parse();this.params[k]=v;};
+g.nn.prototype.nf=function(){this.parse();var out=[];for(var k in this.params){out.push(k+"="+this.params[k]);}return this.base+"?"+out.join("&");};
+Nl=function(val){return val[aa[3]]("")[aa[2]]()[aa[4]]("");};
+Kl=function(s){return s[aa[3]]("")[aa[2]]().slice(2)[aa[4]]("");};
+ZK=function(a,b,c){b=b===void 0?"":b;c=c===void 0?"":c;a=new g.nn(a,!0);a.set("alr","yes");c&&(c=Kl(decodeURIComponent(c)),a[aa[1]](b,encodeURIComponent(c)));return a;};
+})(_yt_player);"#;
+
+        let (prepared, is_sliced) =
+            prepare_and_verify_player_script(synthetic_base, "disk1234").expect("prepare");
+        assert!(is_sliced);
+
+        let cipher = PlayerCipher {
+            player_id: "disk1234".to_string(),
+            signature_timestamp: 20799,
+            prepared_script: prepared,
+            is_sliced: true,
+            fetched_at: Instant::now(),
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-cipher-cache-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("player_cipher.json");
+        save_disk_cached_cipher_to_path(&path, &cipher).expect("save disk cache");
+
+        let loaded = load_disk_cached_cipher_from_path(&path)
+            .await
+            .expect("load disk cache");
+        assert_eq!(loaded.player_id, "disk1234");
+        assert_eq!(loaded.signature_timestamp, 20799);
+        assert!(loaded.is_sliced);
+
+        // Multiple rapid decipher calls reuse the persistent warm boa_engine Context.
+        for n_in in ["alpha12345", "beta67890", "gammaABCDE"] {
+            let out = decipher_stream_url(
+                &loaded,
+                CipherInput {
+                    url: format!("https://rr1.googlevideo.com/videoplayback?n={n_in}"),
+                    sp: "sig".into(),
+                    s: "12345678".into(),
+                },
+            )
+            .await
+            .expect("warm decipher");
+            let expected_n: String = n_in.chars().rev().collect();
+            assert!(out.contains(&format!("n={expected_n}")), "got {out}");
+            assert!(out.contains("sig=654321"), "got {out}");
+        }
+
+        // Corrupt JSON must be ignored gracefully.
+        fs::write(&path, "{not valid json").expect("write corrupt");
+        assert!(load_disk_cached_cipher_from_path(&path).await.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

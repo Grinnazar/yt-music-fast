@@ -1,7 +1,7 @@
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::ptr;
-use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -437,19 +437,40 @@ fn load_first_library(candidates: &[&str]) -> Result<Library, String> {
     Err(last_err)
 }
 
+struct LinuxSlotState {
+    pending_attach: Option<(rtrb::Consumer<f32>, Arc<PlaybackClock>)>,
+    shutdown: bool,
+}
+
+struct LinuxOutputSlot {
+    state: Mutex<LinuxSlotState>,
+    cv: Condvar,
+    alive: AtomicBool,
+}
+
 pub struct LinuxOutput {
+    sample_rate: u32,
     shared: Arc<PlaybackClock>,
+    slot: Arc<LinuxOutputSlot>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl LinuxOutput {
     pub fn start(
         sample_rate: u32,
-        mut consumer: rtrb::Consumer<f32>,
+        consumer: rtrb::Consumer<f32>,
         shared: Arc<PlaybackClock>,
     ) -> Result<Self, YtmError> {
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), YtmError>>(1);
-        let thread_shared = Arc::clone(&shared);
+        let slot = Arc::new(LinuxOutputSlot {
+            state: Mutex::new(LinuxSlotState {
+                pending_attach: Some((consumer, Arc::clone(&shared))),
+                shutdown: false,
+            }),
+            cv: Condvar::new(),
+            alive: AtomicBool::new(true),
+        });
+        let thread_slot = Arc::clone(&slot);
 
         let thread = thread::Builder::new()
             .name("ytm-audio-linux".to_string())
@@ -460,6 +481,7 @@ impl LinuxOutput {
                         b
                     }
                     Err(err) => {
+                        thread_slot.alive.store(false, Ordering::Release);
                         let _ = init_tx.send(Err(err));
                         return;
                     }
@@ -467,102 +489,129 @@ impl LinuxOutput {
 
                 // 1024 stereo frames (~21.3ms at 48 kHz).
                 let mut buf = vec![0.0f32; 1024 * 2];
-                let mut smoother = GainSmoother::new(sample_rate, thread_shared.target_gain());
-                let mut was_paused = false;
 
-                loop {
-                    if thread_shared.stopped.load(Ordering::Acquire) {
-                        backend.flush();
-                        break;
-                    }
-
-                    if thread_shared.flush_pending.swap(false, Ordering::AcqRel) {
-                        drain_ring_consumer(&mut consumer);
-                        backend.flush();
-                        thread_shared.notify_decoder();
-                    }
-
-                    if thread_shared.paused.load(Ordering::Acquire) {
-                        if !was_paused {
-                            backend.flush();
-                            was_paused = true;
-                        }
-                        let guard = thread_shared
-                            .wake_lock
+                'outer: loop {
+                    let (mut consumer, thread_shared) = {
+                        let mut guard = thread_slot
+                            .state
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        if thread_shared.paused.load(Ordering::Acquire)
-                            && !thread_shared.stopped.load(Ordering::Acquire)
-                            && !thread_shared.flush_pending.load(Ordering::Acquire)
-                        {
-                            drop(thread_shared.wake_cv.wait(guard));
-                        }
-                        continue;
-                    }
-                    was_paused = false;
-
-                    let avail = consumer.slots();
-                    let to_read = (avail & !1).min(buf.len());
-                    if to_read == 0 {
-                        if thread_shared.decoder_eof.load(Ordering::Acquire) {
-                            backend.drain();
-                            if !thread_shared.stopped.load(Ordering::Acquire) {
-                                thread_shared.output_finished.store(true, Ordering::Release);
-                                thread_shared.finished_notify.notify_one();
+                        loop {
+                            if guard.shutdown {
+                                break 'outer;
                             }
-                            break;
+                            if let Some(pair) = guard.pending_attach.take() {
+                                break pair;
+                            }
+                            guard = thread_slot
+                                .cv
+                                .wait(guard)
+                                .unwrap_or_else(|e| e.into_inner());
                         }
-                        let guard = thread_shared
-                            .wake_lock
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if !thread_shared.stopped.load(Ordering::Acquire)
-                            && !thread_shared.paused.load(Ordering::Acquire)
-                            && !thread_shared.flush_pending.load(Ordering::Acquire)
-                            && consumer.slots() < 2
-                        {
-                            let _ = thread_shared
-                                .wake_cv
-                                .wait_timeout(guard, Duration::from_millis(5));
-                        }
-                        continue;
-                    }
-
-                    let copied = match consumer.read_chunk(to_read) {
-                        Ok(chunk) => {
-                            let (s1, s2) = chunk.as_slices();
-                            buf[..s1.len()].copy_from_slice(s1);
-                            buf[s1.len()..s1.len() + s2.len()].copy_from_slice(s2);
-                            let total = s1.len() + s2.len();
-                            chunk.commit_all();
-                            total
-                        }
-                        Err(_) => 0,
                     };
 
-                    thread_shared.notify_decoder();
+                    let mut smoother =
+                        GainSmoother::new(sample_rate, thread_shared.target_gain());
+                    let mut was_paused = false;
 
-                    if copied >= 2 {
-                        let target = thread_shared.target_gain();
-                        for frame in buf[..copied].as_chunks_mut::<2>().0 {
-                            let g = smoother.next_gain(target);
-                            frame[0] = (frame[0] * g).clamp(-1.0, 1.0);
-                            frame[1] = (frame[1] * g).clamp(-1.0, 1.0);
-                        }
-
-                        if let Err(err) = backend.write(&buf[..copied]) {
-                            warn!(error = %err, "Linux audio write error");
+                    loop {
+                        if thread_shared.stopped.load(Ordering::Acquire) {
+                            backend.flush();
                             break;
                         }
-                        thread_shared.advance_frames((copied / 2) as u64);
+
+                        if thread_shared.flush_pending.swap(false, Ordering::AcqRel) {
+                            drain_ring_consumer(&mut consumer);
+                            backend.flush();
+                            thread_shared.notify_decoder();
+                        }
+
+                        if thread_shared.paused.load(Ordering::Acquire) {
+                            if !was_paused {
+                                backend.flush();
+                                was_paused = true;
+                            }
+                            let guard = thread_shared
+                                .wake_lock
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if thread_shared.paused.load(Ordering::Acquire)
+                                && !thread_shared.stopped.load(Ordering::Acquire)
+                                && !thread_shared.flush_pending.load(Ordering::Acquire)
+                            {
+                                drop(thread_shared.wake_cv.wait(guard));
+                            }
+                            continue;
+                        }
+                        was_paused = false;
+
+                        let avail = consumer.slots();
+                        let to_read = (avail & !1).min(buf.len());
+                        if to_read == 0 {
+                            if thread_shared.decoder_eof.load(Ordering::Acquire) {
+                                backend.drain();
+                                if !thread_shared.stopped.load(Ordering::Acquire) {
+                                    thread_shared.output_finished.store(true, Ordering::Release);
+                                    thread_shared.finished_notify.notify_one();
+                                }
+                                break;
+                            }
+                            let guard = thread_shared
+                                .wake_lock
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if !thread_shared.stopped.load(Ordering::Acquire)
+                                && !thread_shared.paused.load(Ordering::Acquire)
+                                && !thread_shared.flush_pending.load(Ordering::Acquire)
+                                && consumer.slots() < 2
+                            {
+                                let _ = thread_shared
+                                    .wake_cv
+                                    .wait_timeout(guard, Duration::from_millis(5));
+                            }
+                            continue;
+                        }
+
+                        let copied = match consumer.read_chunk(to_read) {
+                            Ok(chunk) => {
+                                let (s1, s2) = chunk.as_slices();
+                                buf[..s1.len()].copy_from_slice(s1);
+                                buf[s1.len()..s1.len() + s2.len()].copy_from_slice(s2);
+                                let total = s1.len() + s2.len();
+                                chunk.commit_all();
+                                total
+                            }
+                            Err(_) => 0,
+                        };
+
+                        thread_shared.notify_decoder();
+
+                        if copied >= 2 {
+                            let target = thread_shared.target_gain();
+                            for frame in buf[..copied].as_chunks_mut::<2>().0 {
+                                let g = smoother.next_gain(target);
+                                frame[0] = (frame[0] * g).clamp(-1.0, 1.0);
+                                frame[1] = (frame[1] * g).clamp(-1.0, 1.0);
+                            }
+
+                            if let Err(err) = backend.write(&buf[..copied]) {
+                                warn!(error = %err, "Linux audio write error");
+                                break 'outer;
+                            }
+                            thread_shared.advance_frames((copied / 2) as u64);
+                        }
                     }
                 }
+
+                thread_slot.alive.store(false, Ordering::Release);
             })
             .map_err(|e| YtmError::Audio(format!("failed to spawn Linux audio thread: {e}")))?;
 
         match init_rx.recv() {
             Ok(Ok(())) => Ok(Self {
+                sample_rate,
                 shared,
+                slot,
                 thread: Some(thread),
             }),
             Ok(Err(err)) => {
@@ -578,6 +627,37 @@ impl LinuxOutput {
         }
     }
 
+    /// Reuses the already-open PulseAudio/PipeWire/ALSA backend if `sample_rate` matches and
+    /// the output thread is healthy, avoiding device teardown/reopen latency on track switches.
+    pub fn try_reuse(
+        &mut self,
+        sample_rate: u32,
+        consumer: rtrb::Consumer<f32>,
+        shared: Arc<PlaybackClock>,
+    ) -> bool {
+        if sample_rate != self.sample_rate || !self.slot.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        self.shared.request_stop();
+        let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.shutdown {
+            return false;
+        }
+        guard.pending_attach = Some((consumer, Arc::clone(&shared)));
+        drop(guard);
+        self.shared = shared;
+        self.slot.cv.notify_all();
+        true
+    }
+
+    /// Detaches the current track's playback clock and flushes hardware buffers while keeping
+    /// the audio device warm and parked at 0% CPU for the upcoming track.
+    pub fn detach(&mut self) {
+        self.shared.request_stop();
+        let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_attach = None;
+    }
+
     pub fn pause(&self) {
         self.shared.set_paused(true);
     }
@@ -591,7 +671,13 @@ impl LinuxOutput {
     }
 
     fn shutdown_inner(&mut self) {
+        {
+            let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            guard.pending_attach = None;
+        }
         self.shared.request_stop();
+        self.slot.cv.notify_all();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }

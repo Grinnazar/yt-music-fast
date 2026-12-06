@@ -607,8 +607,11 @@ impl YtMusicApp {
         } else {
             app.spawn_load_session(ctx);
             app.spawn_load_home(ctx, DiscoverMode::Home, false);
-            if !app.screenshot.is_active() && app.settings.auto_check_updates {
-                app.spawn_check_updates(ctx, false);
+            if !app.screenshot.is_active() {
+                app.spawn_warmup_playback();
+                if app.settings.auto_check_updates {
+                    app.spawn_check_updates(ctx, false);
+                }
             }
         }
 
@@ -1671,6 +1674,13 @@ impl YtMusicApp {
             let res = client.load_saved_session().await.map_err(|e| e.to_string());
             let _ = tx.send(AsyncResult::SessionLoaded(res));
             ctx.request_repaint();
+        });
+    }
+
+    fn spawn_warmup_playback(&self) {
+        let client = self.client.clone();
+        self.rt_handle.spawn(async move {
+            client.warmup_playback().await;
         });
     }
 
