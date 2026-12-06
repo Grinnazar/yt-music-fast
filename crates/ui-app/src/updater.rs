@@ -263,9 +263,14 @@ fn emit_progress(tx: &Option<UnboundedSender<UpdateProgress>>, progress: UpdateP
 }
 
 /// Downloads, SHA-256 verifies, atomically replaces the current binary, and relaunches Resona.
+///
+/// If `before_relaunch` is provided, it is invoked right after the updated binary is in place
+/// and immediately BEFORE spawning the new process (used to release the single-instance lock
+/// so the relaunched binary becomes primary without contention).
 pub async fn download_and_install_update(
     release: &ReleaseInfo,
     progress_tx: Option<UnboundedSender<UpdateProgress>>,
+    before_relaunch: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<InstallUpdateOutcome, String> {
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Could not locate current executable: {e}"))?;
@@ -284,7 +289,14 @@ pub async fn download_and_install_update(
     let tmp_path = exe_dir.join(".resona-update.tmp");
     let _ = fs::remove_file(&tmp_path);
 
-    let result = download_verify_and_swap(release, &current_exe, &tmp_path, &progress_tx).await;
+    let result = download_verify_and_swap(
+        release,
+        &current_exe,
+        &tmp_path,
+        &progress_tx,
+        before_relaunch,
+    )
+    .await;
     if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
@@ -296,6 +308,7 @@ async fn download_verify_and_swap(
     current_exe: &Path,
     tmp_path: &Path,
     progress_tx: &Option<UnboundedSender<UpdateProgress>>,
+    before_relaunch: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<InstallUpdateOutcome, String> {
     let client = build_http_client(Some(Duration::from_secs(300)))?;
 
@@ -398,7 +411,7 @@ async fn download_verify_and_swap(
     }
 
     emit_progress(progress_tx, UpdateProgress::Installing);
-    replace_binary_and_relaunch(tmp_path, current_exe, progress_tx)?;
+    replace_binary_and_relaunch(tmp_path, current_exe, progress_tx, before_relaunch)?;
 
     Ok(InstallUpdateOutcome::Relaunched)
 }
@@ -408,6 +421,7 @@ fn replace_binary_and_relaunch(
     tmp_path: &Path,
     current_exe: &Path,
     progress_tx: &Option<UnboundedSender<UpdateProgress>>,
+    before_relaunch: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -418,6 +432,10 @@ fn replace_binary_and_relaunch(
         .map_err(|e| format!("Failed to replace executable {}: {e}", current_exe.display()))?;
 
     emit_progress(progress_tx, UpdateProgress::ReadyToRestart);
+
+    if let Some(release_lock) = before_relaunch {
+        release_lock();
+    }
 
     Command::new(current_exe)
         .spawn()
@@ -431,6 +449,7 @@ fn replace_binary_and_relaunch(
     tmp_path: &Path,
     current_exe: &Path,
     progress_tx: &Option<UnboundedSender<UpdateProgress>>,
+    before_relaunch: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<(), String> {
     let old_exe = old_binary_path(current_exe);
     if old_exe.exists() {
@@ -451,6 +470,10 @@ fn replace_binary_and_relaunch(
 
     emit_progress(progress_tx, UpdateProgress::ReadyToRestart);
 
+    if let Some(release_lock) = before_relaunch {
+        release_lock();
+    }
+
     Command::new(current_exe)
         .spawn()
         .map_err(|e| format!("Updated binary installed, but failed to relaunch: {e}"))?;
@@ -463,10 +486,14 @@ fn replace_binary_and_relaunch(
     tmp_path: &Path,
     current_exe: &Path,
     progress_tx: &Option<UnboundedSender<UpdateProgress>>,
+    before_relaunch: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<(), String> {
     fs::rename(tmp_path, current_exe)
         .map_err(|e| format!("Failed to replace executable: {e}"))?;
     emit_progress(progress_tx, UpdateProgress::ReadyToRestart);
+    if let Some(release_lock) = before_relaunch {
+        release_lock();
+    }
     Command::new(current_exe)
         .spawn()
         .map_err(|e| format!("Updated binary installed, but failed to relaunch: {e}"))?;

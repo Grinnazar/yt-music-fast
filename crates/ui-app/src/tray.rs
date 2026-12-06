@@ -294,8 +294,8 @@ impl WindowWakeTarget {
         if let Some(raw_hwnd) = self.hwnd {
             use windows_sys::Win32::Foundation::HWND;
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
-                WM_PAINT,
+                BringWindowToTop, IsIconic, PostMessageW, SetForegroundWindow, ShowWindow,
+                SW_RESTORE, SW_SHOW, WM_PAINT,
             };
             let hwnd = raw_hwnd as HWND;
             unsafe {
@@ -304,6 +304,7 @@ impl WindowWakeTarget {
                 } else {
                     ShowWindow(hwnd, SW_SHOW);
                 }
+                BringWindowToTop(hwnd);
                 SetForegroundWindow(hwnd);
                 PostMessageW(hwnd, WM_PAINT, 0, 0);
             }
@@ -579,6 +580,15 @@ impl TrayController {
     /// Accesses the platform-aware `WindowWakeTarget`.
     pub fn wake_target(&self) -> &WindowWakeTarget {
         &self.shared.wake
+    }
+
+    /// Restores, unminimizes, and focuses the main window from any thread (used by the
+    /// single-instance activation listener), immediately clearing `window_hidden`/`window_minimized`
+    /// and refreshing the tray menu label even when `eframe::App::update()` is paused.
+    pub fn show_and_focus_window(&self) {
+        if let Some(next) = dispatch_tray_command(TrayCommand::ShowWindow, &self.shared) {
+            self.push_state_to_backend(next);
+        }
     }
 
     /// Marks the window as hidden to tray and stamps the hide timestamp so UI reconciliation
@@ -1391,6 +1401,13 @@ mod tests {
         assert!(!window_minimized.load(Ordering::SeqCst));
         assert!(!shown_state.window_hidden);
         assert_eq!(shown_state.show_hide_label, "Hide Resona");
+
+        // External single-instance wakeup (`show_and_focus_window`) restores from both hidden and minimized.
+        window_hidden.store(true, Ordering::SeqCst);
+        window_minimized.store(true, Ordering::SeqCst);
+        controller.show_and_focus_window();
+        assert!(!window_hidden.load(Ordering::SeqCst));
+        assert!(!window_minimized.load(Ordering::SeqCst));
 
         // Quit sets explicit_quit flag cleanly.
         assert!(!explicit_quit.load(Ordering::SeqCst));

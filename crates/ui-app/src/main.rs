@@ -9,6 +9,7 @@ mod art_cache;
 mod demo;
 mod icons;
 mod install;
+mod single_instance;
 mod theme;
 mod tray;
 mod updater;
@@ -25,11 +26,13 @@ use ytm_core::StreamResolver;
 
 use crate::app::{CliOptions, YtMusicApp};
 use crate::demo::{DemoCover, DemoView};
+use crate::single_instance::{AcquireOutcome, SingleInstanceGuard};
 
 enum ParseOutcome {
     Run(CliOptions),
     Install,
     Uninstall,
+    Version,
     Help,
 }
 
@@ -43,6 +46,8 @@ where
     while let Some(arg) = iter.next() {
         if arg == "--help" || arg == "-h" {
             return Ok(ParseOutcome::Help);
+        } else if arg == "--version" || arg == "-V" {
+            return Ok(ParseOutcome::Version);
         } else if arg == "--install" {
             return Ok(ParseOutcome::Install);
         } else if arg == "--uninstall" {
@@ -115,6 +120,7 @@ fn print_usage() {
          \t--demo-cover <indigo|emerald|amber|crimson|magenta|cyan|teal|violet|black|silver>\n\
          \t                                                           Override active demo album cover color\n\
          \t--demo-scrub-hover                                         Force scrub-bar hover preview for screenshots\n\
+         \t-V, --version                                              Print version information\n\
          \t-h, --help                                                 Print this help message",
         updater::CURRENT_VERSION
     );
@@ -143,6 +149,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         },
+        Ok(ParseOutcome::Version) => {
+            println!("Resona v{}", updater::CURRENT_VERSION);
+            return Ok(());
+        }
         Ok(ParseOutcome::Help) => {
             print_usage();
             return Ok(());
@@ -153,11 +163,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    updater::cleanup_old_binary_on_startup();
-
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,winit=warn,eframe=warn,egui_glow=warn"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let is_ephemeral = cli.screenshot.is_some() || cli.demo_view.is_some();
+
+    // Acquire single-instance guard BEFORE creating any window, tray icon, or Tokio runtime.
+    // CLI/ephemeral modes (--help, --version, --install, --uninstall, --screenshot, --demo-view)
+    // bypass single-instance so tests and desktop integration work alongside a live Resona app.
+    let single_instance = if single_instance::should_enforce_for_cli(
+        cli.screenshot.is_some(),
+        cli.demo_view.is_some(),
+    ) {
+        match single_instance::acquire() {
+            AcquireOutcome::Primary(guard) => guard,
+            AcquireOutcome::SecondaryNotified => return Ok(()),
+        }
+    } else {
+        SingleInstanceGuard::disabled()
+    };
+
+    updater::cleanup_old_binary_on_startup();
 
     // Compact 2-worker Tokio runtime for minimal idle footprint during gaming.
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -166,8 +193,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
     let rt_handle = rt.handle().clone();
-
-    let is_ephemeral = cli.screenshot.is_some() || cli.demo_view.is_some();
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("Resona — Native YouTube Music")
@@ -202,6 +227,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 snapshot_rx,
                 event_rx,
                 window_handle,
+                single_instance,
                 cli,
             )))
         }),
@@ -266,6 +292,14 @@ mod tests {
         assert!(matches!(
             parse_cli_args(["resona".into(), "--uninstall".into()]).expect("parse uninstall"),
             ParseOutcome::Uninstall
+        ));
+        assert!(matches!(
+            parse_cli_args(["resona".into(), "--version".into()]).expect("parse version"),
+            ParseOutcome::Version
+        ));
+        assert!(matches!(
+            parse_cli_args(["resona".into(), "-V".into()]).expect("parse -V"),
+            ParseOutcome::Version
         ));
         assert!(
             parse_cli_args(["resona".into(), "--demo-view".into(), "bogus".into()]).is_err()

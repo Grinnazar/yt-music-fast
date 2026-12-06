@@ -21,6 +21,7 @@ use crate::art_cache::ArtCache;
 use crate::demo::{DemoCover, DemoView, build_demo_seed};
 use crate::icons::{self, Icon};
 use crate::install::{self, DesktopIntegrationStatus};
+use crate::single_instance::SingleInstanceGuard;
 use crate::theme::{self, AlbumPalette, AppSettings, DynamicTheme, ThemeStyle};
 use crate::tray::{self, CloseDecision, TrayController, WindowWakeTarget};
 use crate::updater::{self, InstallUpdateOutcome, ReleaseInfo, UpdateCheckResult, UpdateProgress};
@@ -352,6 +353,7 @@ pub struct YtMusicApp {
     window_hidden: Arc<AtomicBool>,
     explicit_quit: Arc<AtomicBool>,
     tray: TrayController,
+    single_instance: SingleInstanceGuard,
     pub demo_mode: bool,
     pub demo_scrub_hover: bool,
 
@@ -438,6 +440,7 @@ impl YtMusicApp {
         snapshot_rx: watch::Receiver<PlaybackSnapshot>,
         event_rx: broadcast::Receiver<AudioEvent>,
         window_handle: Option<RawWindowHandle>,
+        single_instance: SingleInstanceGuard,
         cli: CliOptions,
     ) -> Self {
         let (async_tx, async_rx) = mpsc::unbounded_channel();
@@ -458,6 +461,9 @@ impl YtMusicApp {
             explicit_quit.clone(),
             tray_enabled,
         );
+        // Attach the live tray/window wake target so secondary launches restore & focus
+        // immediately (and replay any activation signal that arrived during startup).
+        single_instance.attach_tray(tray.clone());
 
         spawn_audio_wake_bridge(
             &rt_handle,
@@ -544,6 +550,7 @@ impl YtMusicApp {
             window_hidden,
             explicit_quit,
             tray,
+            single_instance,
             demo_mode,
             demo_scrub_hover,
             update_status: UpdateUiStatus::Idle,
@@ -2035,6 +2042,7 @@ impl YtMusicApp {
 
         let tx = self.async_tx.clone();
         let ctx = ctx.clone();
+        let si_handle = self.single_instance.handle();
         self.rt_handle.spawn(async move {
             // Relay progress updates while waking the UI cleanly on each chunk.
             let (inner_tx, mut inner_rx) = mpsc::unbounded_channel();
@@ -2046,7 +2054,15 @@ impl YtMusicApp {
                 }
             });
 
-            let res = updater::download_and_install_update(&release, Some(inner_tx)).await;
+            let before_relaunch: Box<dyn FnOnce() + Send> = Box::new(move || {
+                si_handle.release();
+            });
+            let res = updater::download_and_install_update(
+                &release,
+                Some(inner_tx),
+                Some(before_relaunch),
+            )
+            .await;
             let _ = relay.await;
             let _ = tx.send(AsyncResult::UpdateInstallFinished {
                 release,
@@ -3363,6 +3379,7 @@ impl eframe::App for YtMusicApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_debounced_volume_save(true);
         self.cancel_browser_sign_in();
+        self.single_instance.release();
         self.tray.shutdown();
         self.engine.send(AudioCommand::Shutdown);
     }
